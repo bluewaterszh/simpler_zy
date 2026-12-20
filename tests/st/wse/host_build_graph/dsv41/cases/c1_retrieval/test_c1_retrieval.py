@@ -32,6 +32,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.reuse_audit import (
 )
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache, bind_main_cache
 from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS
+from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import RetrievalMode
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import launch, prepare
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
@@ -297,6 +298,29 @@ def _check_public_headers(worker, scan, data, mode):
     return tuple(row.tobytes() for values in views.values() for row in values.values())
 
 
+def _check_static_fields(worker, scan, mode, monkeypatch):
+    """Probe the actual metadata and each present directory before replay."""
+    names = {"cache", "summaries", "return"}
+    if mode is RetrievalMode.C1:
+        names.update(("header", "block"))
+    checked = {}
+    for site, frame in scan.frames.items():
+        arena = scan.arenas[site]
+        offset, size = frame.slots["meta"]
+        assert offset == 0 and size in (16, 128)
+        checked.setdefault(f"metadata{size}", arena.slice(offset, size))
+        for name in names & frame.slots.keys():
+            if frame.slots[name][1]:
+                checked.setdefault(name, arena.slice(*frame.slots[name]))
+    assert {"cache", "metadata128"} <= checked.keys()
+    with monkeypatch.context() as guard:
+        guard.setattr(Worker, "copy_to", lambda *_: pytest.fail("Scan field replacement reached H2D"))
+        for ep in checked.values():
+            with pytest.raises(ValueError, match="overlaps retained"):
+                upload(worker, ep.address + (ep.nbytes - 1), b"\x00")
+    scan.validate()
+
+
 def _reject_occupied_header(worker, data, devices, monkeypatch):
     memory = worker.device_memory(worker_id=0)
     anchor = memory.alloc_local((0,), shape=(128,), dtype=DataType.UINT8)
@@ -365,6 +389,8 @@ def test_c1_tail_rebind(request, tmp_path, st_platform, st_device_ids, native_pr
                 )
                 for child, args in enumerate(submitted):
                     check_scan_args(scan, child, args)
+                if not replay:
+                    _check_static_fields(worker, scan, mode, monkeypatch)
                 current = _check_public_headers(worker, scan, data, mode)
                 assert current == originals.setdefault(name, current)
             previous = scan

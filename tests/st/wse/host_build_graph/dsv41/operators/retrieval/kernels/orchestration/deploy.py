@@ -578,18 +578,19 @@ def _allocate(plan, cleanup, site, n):
     return Endpoint(alloc[0], n, child, core, plan.device_ids[child])
 
 
-def _candidate(batch, plan, cleanup, frame):
+def _candidate(batch, plan, cleanup, frame, immutable):
     owner = LI_GROUPS[frame.token][frame.stripe]
     if plan.headers:
         data = plan.headers[owner].tobytes()
         ep = _allocate(plan, cleanup, frame.site, len(data))
         view = _operand(batch, ep, write=True, dtype=DataType.INT32, shape=(1, CAND_POOL))
         batch.write(view, data)
+        immutable.append(view)
         return view.tensor
     return _operand(batch, plan.inputs["cand_pool"][owner], shape=(1, CAND_POOL), dtype=DataType.INT32).tensor
 
 
-def _inputs(batch, plan, cleanup, frame, local_pages, addresses):
+def _inputs(batch, plan, cleanup, frame, local_pages, addresses, immutable):
     t, s = frame.token, frame.stripe
     origin = plan.slots[t].index(frame.site)
 
@@ -597,6 +598,7 @@ def _inputs(batch, plan, cleanup, frame, local_pages, addresses):
         ep = _allocate(plan, cleanup, frame.site, len(payload))
         view = _operand(batch, ep, write=True, dtype=dtype, shape=shape)
         batch.write(view, payload)
+        immutable.append(view)
         return ep, view.tensor
 
     stride = 0
@@ -630,12 +632,14 @@ def _inputs(batch, plan, cleanup, frame, local_pages, addresses):
     else:
         pages = weight.tensor(shapes=(1,), dtype=DataType.UINT32)
     candidates = (
-        _candidate(batch, plan, cleanup, frame) if plan.rescan else weight.tensor(shapes=(1,), dtype=DataType.INT32)
+        _candidate(batch, plan, cleanup, frame, immutable)
+        if plan.rescan
+        else weight.tensor(shapes=(1,), dtype=DataType.INT32)
     )
     return (q, w, pages, candidates), stride
 
 
-def _initialize(batch, frame, arena, stride):
+def _initialize(batch, frame, arena, stride, immutable):
     def view(offset, n):
         return _operand(batch, arena.slice(offset, n), write=True)
 
@@ -643,8 +647,13 @@ def _initialize(batch, frame, arena, stride):
         if n:
             batch.runtime_write(view(start, n))
 
+    def stable(start, n):
+        operand = view(start, n)
+        immutable.append(operand)
+        return operand
+
     meta = np.asarray(frame.words(stride), "<u4")
-    batch.write(view(0, meta.nbytes), meta.tobytes())
+    batch.write(stable(0, meta.nbytes), meta.tobytes())
     for name, (start, n) in frame.slots.items():
         if name in ("meta", "cache", "summaries", "return", "selection_out", "candidate_out"):
             continue
@@ -656,11 +665,11 @@ def _initialize(batch, frame, arena, stride):
             live = L.header_bytes(frame.visible, blocks=name == "block")
             runtime(start, live)
             if live < n:
-                batch.write(view(start + live, n - live), b"\xff" * (n - live))
+                batch.write(stable(start + live, n - live), b"\xff" * (n - live))
         elif name in ("codes", "scales") and frame.tail:
             live = frame.tail * (64 if name == "codes" else 4)
             runtime(start, live)
-            tail = view(start + live, n - live)
+            tail = stable(start + live, n - live)
             if name == "codes":
                 batch.zero(tail)
             else:
@@ -671,12 +680,12 @@ def _initialize(batch, frame, arena, stride):
             if frame.flags & L.MERGE and not frame.flags & (L.C1 | L.CANDIDATES) and frame.count % 32:
                 first = L.sentinel_offset(frame.capacity) + 4 * frame.count
                 count = 32 - frame.count % 32
-                batch.write(view(start + first, 4 * count), np.full(count, 0x7FFFFFFF, "<i4").tobytes())
+                batch.write(stable(start + first, 4 * count), np.full(count, 0x7FFFFFFF, "<i4").tobytes())
         elif name == "scores" and frame.flags & L.OBSERVE:
             live = 2 * L.align(frame.fragment.rows, 128)
             runtime(start, live)
             if live < n:
-                batch.zero(view(start + live, n - live))
+                batch.zero(stable(start + live, n - live))
         else:
             runtime(start, n)
 
@@ -699,7 +708,7 @@ def _remote_packets(batch, t, token, merger, arenas):
     return packets
 
 
-def _directories(batch, plan, frames, arenas, views, addresses):
+def _directories(batch, plan, frames, arenas, views, addresses, immutable):
     selection = {}
     actual = {}
     replicas = {(v.child, v.core): rank for rank, v in views["split_k"].items()}
@@ -733,6 +742,7 @@ def _directories(batch, plan, frames, arenas, views, addresses):
             def table(name, sources):
                 start, size = x.slots[name]
                 target = _operand(batch, a.slice(start, size), write=True)
+                immutable.append(target)
                 prepare_sram_peers(batch, name=f"Scan.{name}[{t},{s}]", sources=sources, targets=(target,))
 
             if x.fragment.rows:
@@ -815,14 +825,14 @@ def _arguments(arenas, fields):
     return tuple(tasks)
 
 
-def _prepare_frame(batch, plan, frame, owner, cleanup, local_pages, addresses):
+def _prepare_frame(batch, plan, frame, owner, cleanup, local_pages, addresses, immutable):
     empty = (plan.projection is not None or plan.rescan) and not frame.fragment.rows
     arena = None
     if "selection_out" in frame.slots:
         arena = _allocate(plan, owner, frame.site, frame.length)
         _frame_outputs(plan, frame, arena)
     if not empty:
-        inputs, stride = _inputs(batch, plan, cleanup, frame, local_pages, addresses)
+        inputs, stride = _inputs(batch, plan, cleanup, frame, local_pages, addresses, immutable)
     if arena is None:
         arena = _allocate(plan, owner, frame.site, frame.length)
     if empty:
@@ -831,11 +841,13 @@ def _prepare_frame(batch, plan, frame, owner, cleanup, local_pages, addresses):
             arena.tensor(shapes=(1,), dtype=DataType.UINT8),
             arena.tensor(shapes=(1,), dtype=DataType.BFLOAT16),
             arena.tensor(shapes=(1,), dtype=DataType.UINT32),
-            _candidate(batch, plan, cleanup, frame) if plan.rescan else arena.tensor(shapes=(1,), dtype=DataType.INT32),
+            _candidate(batch, plan, cleanup, frame, immutable)
+            if plan.rescan
+            else arena.tensor(shapes=(1,), dtype=DataType.INT32),
         )
         stride = 0
     frame.locate_scratch(arena.address.base)
-    _initialize(batch, frame, arena, stride)
+    _initialize(batch, frame, arena, stride, immutable)
     return arena, inputs
 
 
@@ -869,22 +881,24 @@ def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_rec
             outputs["cand_pool"] = plan.pool
     addresses = {key: {} for key in ("selected_positions", "candidate_blocks", "scan_weights", "scan_scores")}
     frames, arenas, fields = {}, {}, {}
+    immutable = []
     cache_sites = {(v.child, v.core) for v in views["split_k"].values()}
     for t in range(8):
         receiver = None if receivers is None else receivers[t]
         for x in _plan_token(plan, t, cache_sites, receivers=receiver, fixed_receivers=fixed_receivers):
             key = t, x.stripe
             owner = terminals if x.flags & L.ROOT and not plan.c1 else cleanup
-            a, fields[key] = _prepare_frame(batch, plan, x, owner, cleanup, local_pages, addresses)
+            a, fields[key] = _prepare_frame(batch, plan, x, owner, cleanup, local_pages, addresses, immutable)
             frames[key], arenas[key] = x, a
             if x.flags & L.OBSERVE:
                 start, n = x.slots["scores"]
                 addresses["scan_scores"][LI_GROUPS[t][x.stripe]] = a.slice(start, n)
     fixed_regions, fixed_writes = _reserve_outputs(batch, plan)
     tails = storage.stable_parts(fixed_regions, fixed_writes)
-    if tails:
-        images = (*images, storage.Image(batch.worker, tails, batch=batch))
-    selection, actual = _directories(batch, plan, frames, arenas, views, addresses)
+    selection, actual = _directories(batch, plan, frames, arenas, views, addresses, immutable)
+    # Keep static fields separate from runtime writes, including on in-graph cache paths.
+    static = [storage.region("Scan input", v.address, v.nbytes) for v in immutable]
+    images = (*images, storage.Image(batch.worker, (*static, *tails), batch=batch))
     ranges = _collect_outputs(plan, outputs, addresses, frames, arenas)
     bound = Deployment(
         batch,
@@ -907,6 +921,5 @@ def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_rec
         plan.inputs if publication is not None else None,
         tuple((image, image.revision) for image in images),
     )
-    if images:
-        storage.activate_batch(batch, images)
+    storage.activate_batch(batch, images)
     return bound
