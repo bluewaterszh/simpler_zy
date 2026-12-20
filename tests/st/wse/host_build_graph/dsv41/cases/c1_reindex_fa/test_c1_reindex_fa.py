@@ -30,6 +30,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
 )
 from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.reuse_audit import (
     check_reuse,
+    check_scan_headers,
     invoke,
     measure_initialization,
     poison_records,
@@ -328,7 +329,7 @@ def _check_summaries(roles, headers, start, ratio):
         assert members[0]["summary_received_bytes"] == sum(6 * min(512, n) for n in counts[1:])
         assert members[0]["summary_entries"] == (14 if visible else 0)
         assert all(r["gather_barrier"] == bool(visible) and r["selection_barrier"] for r in members)
-        assert sum(r["selection_bytes"] for r in members) == 9 * 2052
+        assert sum(r["selection_bytes"] for r in members) == 9 * 4 * (1 + min(512, visible))
 
 
 def _reject_aliases(worker, deployment, attended, records, inputs, devices, monkeypatch, reject_write):
@@ -425,8 +426,9 @@ def test_c1_reindex_fa(request, case, remap, tmp_path, st_platform, st_device_id
                     child * per_device + core for child in range(RETICLES) for core in reversed(range(per_device))
                 )
                 inputs = dict(inputs, scope_owners=owners)
-            with measure_initialization(tmp_path / "preparation", pool=True):
+            with measure_initialization(tmp_path / "preparation", pool=True) as prepared:
                 deployment, attended = prepare_reindex(worker, inputs, device_ids=devices)
+            check_scan_headers(worker, deployment, inputs, prepared, base=4 << 20)
             assert not deployment.output_addresses["candidate_blocks"]
             selected = deployment.outputs["selected_positions"]
             records = deployment.output_addresses["selected_positions"]

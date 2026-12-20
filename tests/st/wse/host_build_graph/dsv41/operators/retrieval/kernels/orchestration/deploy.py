@@ -62,6 +62,7 @@ class Deployment:
     cache_sources: dict
     pool_upload: PoolUpload | None
     candidate_publication: object
+    fixed_regions: tuple
     fixed_writes: tuple
     candidate_inputs: object
     images: tuple
@@ -72,6 +73,7 @@ class Deployment:
             self.batch,
             self.batch.worker,
             self.device_ids,
+            self.fixed_regions,
             self.fixed_writes,
             self.images,
             self.candidate_publication,
@@ -155,14 +157,21 @@ class ScanPlan:
     slots: dict
     projection: Projection | None = None
 
+    def fixed_outputs(self):
+        """Yield each complete fixed endpoint and its runtime prefix in publication order."""
+        start, ratio = self.inputs["start"], self.inputs["ratio"]
+        for (token, _, _), ep in self.selection_fa.items():
+            yield "selection_fa", ep, L.header_bytes((start + token + 1) // ratio)
+        candidates = self.pool or self.candidates
+        for token, group in enumerate(LI_GROUPS):
+            size = L.header_bytes((start + token + 1) // ratio, blocks=True)
+            for owner in group:
+                if owner in candidates:
+                    yield "cand_pool" if self.pool else "candidate_blocks", candidates[owner], size
+
     @property
     def outputs(self):
-        outputs = [("selection_fa", e) for e in self.selection_fa.values()]
-        if self.pool:
-            outputs.extend(("cand_pool", e) for e in self.pool.values())
-        else:
-            outputs.extend(("candidate_blocks", e) for e in self.candidates.values())
-        return outputs
+        return [(name, ep) for name, ep, _ in self.fixed_outputs()]
 
     @property
     def writes(self):
@@ -422,6 +431,28 @@ def _token_sites(plan, t, fragments, cache_sites, receivers, fixed_receivers):
     return sites, merge
 
 
+def _plan_headers(plan, frame, receiver):
+    blocks = frame.flags & L.CANDIDATES
+    if plan.c1:
+        # At base zero the existing control record precedes the two fixed public outputs.
+        if not plan.workspace_offset and receiver < 10:
+            frame.reserve("selection_out", 4 * SELECTION)
+            if not receiver and blocks and not plan.pool:
+                frame.reserve("candidate_out", 4 * CAND_POOL, 128)
+        if receiver < 10:
+            frame.reserve("header", 40 if receiver == 0 else 80, 8)
+        if frame.flags & L.POOL_REPLICA:
+            frame.reserve("block", 80, 8)
+        elif receiver == 0 and blocks:
+            frame.reserve("block", 40, 8)
+    elif frame.site == frame.root:
+        frame.reserve("header", 4 * SELECTION, 4)
+        if blocks:
+            frame.reserve("block", 4 * CAND_POOL, 4)
+    elif frame.site == frame.merge:
+        frame.reserve("header", 4 * (1 + frame.count), 4)
+
+
 def _plan_token(plan, t, cache_sites, *, receivers, fixed_receivers):
     inputs = plan.inputs
     v = (inputs["start"] + t + 1) // inputs["ratio"]
@@ -477,19 +508,7 @@ def _plan_token(plan, t, cache_sites, *, receivers, fixed_receivers):
         )
         full = flags & (L.ACTIVE | L.MERGE | L.ROOT | L.C1 | L.OBSERVE)
         frame.reserve("meta", 128 if full else 16, 8)
-        if plan.c1:
-            if receiver < 10:
-                frame.reserve("header", 40 if receiver == 0 else 80, 8)
-            if flags & L.POOL_REPLICA:
-                frame.reserve("block", 80, 8)
-            elif receiver == 0 and blocks:
-                frame.reserve("block", 40, 8)
-        elif x == root:
-            frame.reserve("header", 4 * SELECTION, 4)
-            if blocks:
-                frame.reserve("block", 4 * CAND_POOL, 4)
-        elif x == merge:
-            frame.reserve("header", 4 * (1 + frame.count), 4)
+        _plan_headers(plan, frame, receiver)
         if f.rows:
             frame.reserve("cache", 80, 8)
         score_rows = score_count if observe else f.rows
@@ -521,12 +540,33 @@ def _operand(batch, e, *, write=False, shape=None, dtype=DataType.UINT8):
     return batch.view(value, child=e.child, core=e.core, address=e.address if write else None)
 
 
+def _frame_outputs(plan, frame, arena):
+    """Use the original allocation identity for the fixed outputs inside a zero-base frame."""
+    token = frame.token
+    receiver = plan.slots[token].index(frame.site)
+
+    def locate(targets, key, name):
+        ep = arena.slice(*frame.slots[name])
+        if not host_binding.same_span(ep, targets[key]):
+            raise ValueError("Scan fixed header overlaps an existing low SRAM allocation")
+        targets[key] = ep
+
+    locate(plan.selection_fa, (token, receiver // 5, receiver % 5), "selection_out")
+    if "candidate_out" in frame.slots:
+        locate(plan.candidates, LI_GROUPS[token][0], "candidate_out")
+
+
 def _reserve_outputs(batch, plan):
-    for _, e in plan.outputs:
-        plan.memories[e.child].bind_input(e.tensor(), shape=(e.nbytes,), dtype=DataType.UINT8)
-        target = _operand(batch, e, write=True)
-        batch.runtime_write(target)
-        batch.retain(target)
+    regions, writes = [], []
+    for name, e, live in plan.fixed_outputs():
+        regions.append(storage.region(name, e.address, e.nbytes))
+        writes.append(storage.region(name, e.address, live))
+        batch.retain(_operand(batch, e, write=True))
+        batch.runtime_write(_operand(batch, e.slice(0, live), write=True))
+        if live < e.nbytes:
+            tail = _operand(batch, e.slice(live, e.nbytes - live), write=True)
+            batch.write(tail, b"\xff" * tail.nbytes)
+    return tuple(regions), tuple(writes)
 
 
 def _allocate(plan, cleanup, site, n):
@@ -606,14 +646,14 @@ def _initialize(batch, frame, arena, stride):
     meta = np.asarray(frame.words(stride), "<u4")
     batch.write(view(0, meta.nbytes), meta.tobytes())
     for name, (start, n) in frame.slots.items():
-        if name in ("meta", "cache", "summaries", "return"):
+        if name in ("meta", "cache", "summaries", "return", "selection_out", "candidate_out"):
             continue
         if name in ("ids", "values") and frame.flags & L.MERGE:
             continue
         if frame.flags & L.C1 and name in ("header", "block"):
             continue
-        if name == "header" and not frame.flags & L.CANDIDATES:
-            live = (frame.count + 1) * 4
+        if name in ("header", "block"):
+            live = L.header_bytes(frame.visible, blocks=name == "block")
             runtime(start, live)
             if live < n:
                 batch.write(view(start + live, n - live), b"\xff" * (n - live))
@@ -709,14 +749,15 @@ def _directories(batch, plan, frames, arenas, views, addresses):
             receiver = plan.slots[t].index(x.site)
             if plan.c1 and receiver < 10:
                 local = plan.selection_fa[t, receiver // 5, receiver % 5]
-                out = [_operand(batch, local, write=True)]
+                out = [_operand(batch, local.slice(0, live), write=True)]
                 if receiver:
-                    out.append(_operand(batch, header, write=True))
+                    out.append(selection[t][x.root])
                 table("header", out)
             if plan.c1 and "block" in x.slots:
-                out = [_operand(batch, plan.candidates[group[0]], write=True)]
+                size = L.header_bytes(x.visible, blocks=True)
+                out = [_operand(batch, plan.candidates[group[0]].slice(0, size), write=True)]
                 if receiver:
-                    out.insert(0, _operand(batch, plan.pool[group[receiver]], write=True))
+                    out.insert(0, _operand(batch, plan.pool[group[receiver]].slice(0, size), write=True))
                 table("block", out)
     return selection, actual
 
@@ -774,6 +815,30 @@ def _arguments(arenas, fields):
     return tuple(tasks)
 
 
+def _prepare_frame(batch, plan, frame, owner, cleanup, local_pages, addresses):
+    empty = (plan.projection is not None or plan.rescan) and not frame.fragment.rows
+    arena = None
+    if "selection_out" in frame.slots:
+        arena = _allocate(plan, owner, frame.site, frame.length)
+        _frame_outputs(plan, frame, arena)
+    if not empty:
+        inputs, stride = _inputs(batch, plan, cleanup, frame, local_pages, addresses)
+    if arena is None:
+        arena = _allocate(plan, owner, frame.site, frame.length)
+    if empty:
+        # The merger reads a complete rescan header even when its own score stripe is empty.
+        inputs = (
+            arena.tensor(shapes=(1,), dtype=DataType.UINT8),
+            arena.tensor(shapes=(1,), dtype=DataType.BFLOAT16),
+            arena.tensor(shapes=(1,), dtype=DataType.UINT32),
+            _candidate(batch, plan, cleanup, frame) if plan.rescan else arena.tensor(shapes=(1,), dtype=DataType.INT32),
+        )
+        stride = 0
+    frame.locate_scratch(arena.address.base)
+    _initialize(batch, frame, arena, stride)
+    return arena, inputs
+
+
 def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_receivers=False):
     """Bind every argument and future output in the caller's initialization transaction."""
     if batch.worker is not plan.worker:
@@ -786,8 +851,6 @@ def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_rec
     batch.callback(cleanup.close)
     publication = require_candidates(batch.worker, plan.device_ids, plan.inputs)
     plan.preflight(global_offset)
-    fixed_writes = tuple(storage.region(name, ep.address, ep.nbytes) for name, ep in plan.outputs)
-    _reserve_outputs(batch, plan)
     if plan.projection is None:
         for _, e in plan.live:
             _operand(batch, e)
@@ -811,27 +874,16 @@ def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_rec
         receiver = None if receivers is None else receivers[t]
         for x in _plan_token(plan, t, cache_sites, receivers=receiver, fixed_receivers=fixed_receivers):
             key = t, x.stripe
-            empty = (plan.projection is not None or plan.rescan) and not x.fragment.rows
-            if not empty:
-                inputs, stride = _inputs(batch, plan, cleanup, x, local_pages, addresses)
             owner = terminals if x.flags & L.ROOT and not plan.c1 else cleanup
-            a = _allocate(plan, owner, x.site, x.length)
-            if empty:
-                # The merger still reads the complete rescan header when its own score stripe is empty.
-                inputs = (
-                    a.tensor(shapes=(1,), dtype=DataType.UINT8),
-                    a.tensor(shapes=(1,), dtype=DataType.BFLOAT16),
-                    a.tensor(shapes=(1,), dtype=DataType.UINT32),
-                    _candidate(batch, plan, cleanup, x) if plan.rescan else a.tensor(shapes=(1,), dtype=DataType.INT32),
-                )
-                stride = 0
-            x.locate_scratch(a.address.base)
-            _initialize(batch, x, a, stride)
+            a, fields[key] = _prepare_frame(batch, plan, x, owner, cleanup, local_pages, addresses)
             frames[key], arenas[key] = x, a
-            fields[key] = inputs
             if x.flags & L.OBSERVE:
                 start, n = x.slots["scores"]
                 addresses["scan_scores"][LI_GROUPS[t][x.stripe]] = a.slice(start, n)
+    fixed_regions, fixed_writes = _reserve_outputs(batch, plan)
+    tails = storage.stable_parts(fixed_regions, fixed_writes)
+    if tails:
+        images = (*images, storage.Image(batch.worker, tails, batch=batch))
     selection, actual = _directories(batch, plan, frames, arenas, views, addresses)
     ranges = _collect_outputs(plan, outputs, addresses, frames, arenas)
     bound = Deployment(
@@ -850,6 +902,7 @@ def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_rec
         actual,
         upload,
         publication,
+        fixed_regions,
         fixed_writes,
         plan.inputs if publication is not None else None,
         tuple((image, image.revision) for image in images),

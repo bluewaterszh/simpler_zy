@@ -13,20 +13,20 @@
 #include "exchange/indexed_rows.h"
 
 namespace dsv41 {
+inline void gather_header(unsigned pe, const peer::Endpoint *pair, unsigned capacity) {
+    const auto bytes = pair[0].extent;
+    if (bytes != pair[1].extent || bytes < 4 || bytes > capacity || bytes % 4) __builtin_trap();
+    exchange::gather_segment(pe, exchange::range(pair[0], 0, bytes), pair[1], 0, bytes);
+}
+
 // Both headers belong to the same ordered selection and share a readiness and consumed round.
 inline void publish_selection_fa(
     const wse::Group &group, unsigned pe, const peer::Endpoint *destinations, const peer::Endpoint *candidates
 ) {
     pipe_sync();
     group.sync();
-    if (destinations) {
-        auto *local = exchange::range(destinations[0], 0, 2052);
-        exchange::gather_segment(pe, local, destinations[1], 0, 2052);
-    }
-    if (candidates) {
-        auto *local = exchange::range(candidates[0], 0, 8196);
-        exchange::gather_segment(pe, local, candidates[1], 0, 8196);
-    }
+    if (destinations) gather_header(pe, destinations, 2052);
+    if (candidates) gather_header(pe, candidates, 8196);
     pipe_sync();
     group.sync();
 }

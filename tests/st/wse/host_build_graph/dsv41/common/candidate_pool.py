@@ -51,7 +51,7 @@ class Publication:
         self.index_revision = self.index_generation.revision + 1
         self.table = main["table"].tobytes()
         self.homes = tuple(self.pool["home_tensors"])
-        self.held = storage.Reservation(binding.worker, scan.fixed_writes, publications=1)
+        self.held = storage.Reservation(binding.worker, scan.fixed_regions, publications=1)
         self.stack.callback(self.held.close)
         binding.calls.resources.callback(self.release, binding)
         binding.candidate_publication = self
@@ -167,7 +167,7 @@ class Publication:
                 ):
                     raise ValueError("C1 candidate copy differs from the ordered root")
         expected = tuple(scan.outputs["selection_fa"].values()) + tuple(pool.values())
-        if [(r.starts, r.size) for r in scan.fixed_writes] != [((ep.address.base,), ep.nbytes) for ep in expected]:
+        if [(r.starts, r.size) for r in scan.fixed_regions] != [((ep.address.base,), ep.nbytes) for ep in expected]:
             raise ValueError("C1 candidate publication lost a fixed destination")
 
     def seal(self):
@@ -276,7 +276,7 @@ class Selection:
         for key, ep in self.endpoints.items():
             _check_lane(ep, key, binding.device_ids, 4 * SELECTION)
         regions = tuple(storage.region("C1 selection", e.address, e.nbytes) for e in self.endpoints.values())
-        if [(r.starts, r.size) for r in regions] != [(r.starts, r.size) for r in scan.fixed_writes]:
+        if [(r.starts, r.size) for r in regions] != [(r.starts, r.size) for r in scan.fixed_regions]:
             raise ValueError("C1 selection changed its ordered destination list")
         self.held = storage.Reservation(binding.worker, regions, publications=1)
         self.stack.callback(self.held.close)

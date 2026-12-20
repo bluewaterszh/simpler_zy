@@ -201,13 +201,15 @@ def scan_roles(worker, scan):
                     header_bytes=4 * (1 + min(visible, 512)) if flags & 2 and flags & 64 else 0,
                     selection_sender=bool(flags & 8 and flags & 2),
                     selection_receiver=broadcast,
-                    selection_bytes=2052 if broadcast else 0,
+                    selection_bytes=4 * (1 + min(visible, 512)) if broadcast else 0,
                     selection_barrier=bool(flags & 8),
-                    control_only=not (count or flags & 6 or broadcast),
+                    control_only=not (count or flags & 6 or broadcast or flags & 4096),
                     gather_barrier=bool(flags & 32),
                     header_barrier=bool(flags & 64),
                 )
             )
+            if "cand_pool" in scan.outputs:
+                roles[-1]["candidate_bytes"] = 4 * (1 + min((visible + 7) // 8, 2048)) if flags & 4096 else 0
             block += 1
         assert block == 30
     _scan_communication(roles)
@@ -233,6 +235,7 @@ def scan_roles(worker, scan):
         "control_only",
         "gather_barrier",
         "header_barrier",
+        *(("candidate_bytes",) if "cand_pool" in scan.outputs else ()),
     ):
         counts[name] = [sum(r[name] for r in roles if r["device"] == device) for device in scan.device_ids]
     return dict(

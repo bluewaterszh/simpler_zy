@@ -22,16 +22,6 @@ T *scan_tensor(int64_t value) {
     const auto &tensor = *reinterpret_cast<const Tensor *>(value);
     return reinterpret_cast<T *>(tensor.buffer.addr + tensor.start_offset * get_element_size(tensor.dtype));
 }
-
-void empty_output(int32_t *header, unsigned width, unsigned pe) {
-    if (!pe) header[0] = 0;
-    for (unsigned i = 32 * pe; i < width; i += 128) {
-        pto::VecTileM32<int32_t, 32, 1> invalid;
-        pto::global_tensor<int32_t, pto::RowMajor<32, 1>> out(header + 1 + i);
-        pto::TEXPANDS(invalid, int32_t{-1});
-        pto::TSTORE(out, invalid);
-    }
-}
 }  // namespace
 
 extern "C" void retrieval_scan_and_select(int64_t *args) {
@@ -84,10 +74,10 @@ extern "C" void retrieval_scan_and_select(int64_t *args) {
             pipe_sync();
             group.sync();
         }
-        if (roles & Role::Merge) {
+        if ((roles & Role::Merge) && !pe) {
             if (!plan || plan->count) __builtin_trap();
-            empty_output(index_scan_tile::result(*plan, frame), roles & (Role::C1 | Role::Candidates) ? 512 : 0, pe);
-            if (roles & Role::Candidates) empty_output(index_scan_tile::result(*plan, frame, true), 2048, pe);
+            index_scan_tile::result(*plan, frame)[0] = 0;
+            if (roles & Role::Candidates) index_scan_tile::result(*plan, frame, true)[0] = 0;
         }
     }
     if (roles & Role::Return) {

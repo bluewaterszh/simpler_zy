@@ -25,6 +25,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
 from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.reuse_audit import (
     check_candidate_segments,
     check_scan_args,
+    check_scan_headers,
     invoke,
     measure_initialization,
 )
@@ -111,10 +112,11 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
                 global_offset = 0x100000000
                 with pytest.raises(ValueError, match="page table"):
                     prepare(worker, dict(bound_inputs, start=131064), mode=RetrievalMode.C2, device_ids=devices)
-            with measure_initialization(tmp_path / "preparation", pool=not bound_cache):
+            with measure_initialization(tmp_path / "preparation", pool=not bound_cache) as prepared:
                 deployment = prepare(
                     worker, bound_inputs, mode=RetrievalMode.C2, device_ids=devices, global_offset=global_offset
                 )
+            check_scan_headers(worker, deployment, bound_inputs, prepared)
             assert "selection_fa" not in deployment.outputs
             assert not deployment.fixed_writes
             assert ("candidate_blocks" in deployment.outputs) == (inputs["ratio"] == 1)

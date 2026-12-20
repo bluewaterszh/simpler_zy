@@ -214,20 +214,20 @@ inline Totals gather(const Plan &p, const uint32_t *candidates, uint8_t *frame, 
 template <int C>
 inline void select_global(
     int32_t *header, int32_t *ids, BF *scores, unsigned n, unsigned limit, Scratch<C> &scratch, bool cutoff_last,
-    bool stable, unsigned pe, const wse::BlockGroup &block
+    bool prefilled_scratch, unsigned writable, unsigned pe, const wse::BlockGroup &block
 ) {
+    if (writable > limit || (n < limit ? n : limit) > writable) __builtin_trap();
     const int count = qli_topk_cooperative::select<true, true>(
-        nullptr, header + 1, scores, ids, n, limit, 0, scratch, pe, block, cutoff_last && n >= limit, stable
+        nullptr, header + 1, scores, ids, n, limit, 0, scratch, pe, block, cutoff_last && n >= limit, prefilled_scratch
     );
     if (count != static_cast<int>(n < limit ? n : limit)) __builtin_trap();
-    if (!stable) {
-        for (unsigned i = count + 32 * pe; i < limit; i += 128) {
-            const unsigned rows = limit - i < 32 ? limit - i : 32;
-            pto::VecTileM32<int32_t, 32, 1, pto::DYNAMIC, 1> tail(rows);
-            pto::global_tensor<int32_t, pto::RowMajor<32, 1>> out(header + 1 + i);
-            pto::TEXPANDS(tail, int32_t{-1});
-            pto::TSTORE(out, tail);
-        }
+    // Only a runtime candidate list can shrink the live prefix below its capacity.
+    for (unsigned i = count + 32 * pe; i < writable; i += 128) {
+        const unsigned rows = writable - i < 32 ? writable - i : 32;
+        pto::VecTileM32<int32_t, 32, 1, pto::DYNAMIC, 1> tail(rows);
+        pto::global_tensor<int32_t, pto::RowMajor<32, 1>> out(header + 1 + i);
+        pto::TEXPANDS(tail, int32_t{-1});
+        pto::TSTORE(out, tail);
     }
     if (!pe) header[0] = count;
     pipe_sync();
@@ -236,8 +236,11 @@ inline void select_global(
 
 inline int32_t *result(const Plan &p, uint8_t *frame, bool blocks = false) {
     auto *field = frame + (blocks ? p.block_output : p.header);
-    if (p.member.roles & Role::C1)
-        field = exchange::range(*reinterpret_cast<const peer::Endpoint *>(field), 0, blocks ? 8196 : 2052);
+    if (p.member.roles & Role::C1) {
+        const auto n = (p.member.visible + 7) / 8;
+        const auto count = blocks ? (n < 2048 ? n : 2048) : p.count;
+        field = exchange::range(*reinterpret_cast<const peer::Endpoint *>(field), 0, 4 * (1 + count));
+    }
     return reinterpret_cast<int32_t *>(field);
 }
 
@@ -271,7 +274,7 @@ run(const Plan &p, uint8_t *frame, uint8_t *query, const BF *weight, const uint3
         const bool cutoff = !(flags & Role::C1);
         select_global(
             result(p, frame), ids, scores, n.positions, 512, *scratch, cutoff, cutoff && !(flags & Role::Candidates),
-            pe, block
+            p.count, pe, block
         );
         if (!candidates) {
             const auto *header = result(p, frame);
@@ -289,8 +292,8 @@ run(const Plan &p, uint8_t *frame, uint8_t *query, const BF *weight, const uint3
         }
         if (flags & Role::Candidates)
             select_global(
-                result(p, frame, true), ids + p.total, scores + p.total, n.blocks, 2048, *scratch, cutoff, false, pe,
-                block
+                result(p, frame, true), ids + p.total, scores + p.total, n.blocks, 2048, *scratch, cutoff, false,
+                n.blocks < 2048 ? n.blocks : 2048, pe, block
             );
     }
 }

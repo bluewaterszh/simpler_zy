@@ -70,7 +70,10 @@ The merger derives their live widths from the same candidate header,
 including the position of a partial block. It obtains the ID capacity
 of each sender from its packet extent. Only live entries move.
 The root supplies its local header directly. Nine other Cores receive
-the same full header for the attention readers.
+the count and its bounded position segment. A runtime count below
+`min(visible, 512)` requires filling the remaining IDs in that segment
+with `-1`. The constant tail beyond that maximum is initialized once per
+batch at each receiver. All attention readers retain a full 2052-byte header.
 
 A resident rescan requires the original [L20 publication](../../common/candidate_pool.py).
 K138 writes the ordered 8196 B root directly in its final slot and

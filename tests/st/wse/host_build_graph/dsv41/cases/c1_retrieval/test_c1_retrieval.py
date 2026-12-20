@@ -14,9 +14,10 @@ import json
 import numpy as np
 import pytest
 from simpler import Worker
-from simpler.task_interface import CallConfig
+from simpler.task_interface import CallConfig, DataType
 
 from tests.st.wse.host_build_graph.dsv41.cases.c1_candidate_capacity import application as capacity
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.retrieval import check_selection
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
     check_groups,
     check_retrieval_registration,
@@ -25,15 +26,17 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
 from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.reuse_audit import (
     check_candidate_segments,
     check_scan_args,
+    check_scan_headers,
     invoke,
     measure_initialization,
 )
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache, bind_main_cache
 from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS
-from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import launch
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import RetrievalMode
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import launch, prepare
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
-from . import application
+from . import application, golden
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -132,8 +135,9 @@ def _run_whole_operator(
                 bound_inputs = dict(inputs, main_cache=main, index_cache=pages)
                 with pytest.raises(ValueError, match="page table"):
                     scenario.deploy(worker, dict(bound_inputs, start=256), device_ids=devices)
-            with measure_initialization(tmp_path / "preparation", pool=not bound_cache):
+            with measure_initialization(tmp_path / "preparation", pool=not bound_cache) as prepared:
                 deployment = scenario.deploy(worker, bound_inputs, device_ids=devices, global_offset=global_offset)
+            check_scan_headers(worker, deployment, bound_inputs, prepared)
             assert len(deployment.fixed_writes) == (200 if fanout else 88)
             if bound_cache:
                 assert deployment.next_global_offset >= main["pool"]["nbytes"]
@@ -262,3 +266,112 @@ def test_c1_candidate_delivery(request, tmp_path, st_platform, st_device_ids, na
         fanout=True,
         remap=True,
     )
+
+
+def _check_public_headers(worker, scan, data, mode):
+    views = {
+        name: {owner: read(worker, ep) for owner, ep in scan.output_addresses[name].items()}
+        for name in ("selected_positions", "candidate_blocks")
+    }
+    rescan = "cand_pool" in data
+    if rescan:
+        data = dict(
+            data,
+            query=data["query_codes"],
+            weight=data["scan_weights"],
+            blocks=data["cand_pool"],
+            combined=data["read_only_cache"]["combined_k"],
+            combined_pages=data["history"][1],
+        )
+    errors, count = check_selection(
+        data, views, 1, rescan, check_attention=False, ordered=True, cutoff_last=mode is RetrievalMode.C2
+    )
+    assert count > 0 and not errors, errors
+    for (token, _, _), ep in scan.outputs.get("selection_fa", {}).items():
+        np.testing.assert_array_equal(read(worker, ep), views["selected_positions"][LI_GROUPS[token][0]])
+    if "cand_pool" in scan.outputs:
+        for group in LI_GROUPS:
+            for rank in group:
+                ep = scan.outputs["cand_pool"][rank]
+                np.testing.assert_array_equal(read(worker, ep), views["candidate_blocks"][group[0]])
+    return tuple(row.tobytes() for values in views.values() for row in values.values())
+
+
+def _reject_occupied_header(worker, data, devices, monkeypatch):
+    memory = worker.device_memory(worker_id=0)
+    anchor = memory.alloc_local((0,), shape=(128,), dtype=DataType.UINT8)
+
+    def reject(*args, **kwargs):
+        pytest.fail("occupied selection header reached H2D")
+
+    try:
+        with monkeypatch.context() as guard:
+            guard.setattr(Worker, "copy_to", reject)
+            with pytest.raises(ValueError, match="low SRAM allocation"):
+                application.deploy(worker, data, device_ids=devices)
+    finally:
+        memory.free_local(anchor)
+    assert not worker._fixed_allocations
+
+
+def test_c1_tail_rebind(request, tmp_path, st_platform, st_device_ids, native_profile, monkeypatch):
+    """Fully overwrite both headers, shrink them at the same addresses and expand them again."""
+    devices = tuple(st_device_ids)
+    assert native_profile["hardware"]["core_count"] == 30 and len(devices) == 4
+    worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
+    short = golden.make_inputs("fixed_batch")
+    long = dict(golden.make_inputs("candidate_capacity"), candidate_offset=6 << 20)
+    full = dict(short, cand_pool=[[0, 1]] * 8)
+    sparse = dict(short, cand_pool=[[], [0], [1], [1, 0], [], [1], [0], []])
+    sequence = (
+        ("long", long),
+        ("short", dict(short, candidate_offset=6 << 20)),
+        ("long", long),
+        ("full", full),
+        ("sparse", sparse),
+        ("full", full),
+        ("c2", short),
+    )
+    try:
+        worker.init()
+        _reject_occupied_header(worker, short, devices, monkeypatch)
+        handle = worker.register(application.build_program(tmp_path / "build"))
+        originals, locations = {}, {}
+        previous = None
+        for step, (name, data) in enumerate(sequence):
+            mode = RetrievalMode.C2 if name == "c2" else RetrievalMode.C1
+            with measure_initialization(tmp_path / f"prepare-{step}", pool="cand_pool" not in data) as prepared:
+                scan = prepare(worker, data, mode=mode, device_ids=devices)
+            check_scan_headers(worker, scan, data, prepared)
+            if previous is not None:
+                with pytest.raises(ValueError, match="generation"):
+                    previous.validate()
+            for field in ("selection_fa", "cand_pool"):
+                sites = tuple(r.starts for r in scan.fixed_regions if r.name == field)
+                if sites:
+                    assert sites == locations.setdefault(field, sites)
+            for replay in (False, True):
+                config = CallConfig()
+                config.enable_chip_swimlane = requested_chip_level(request)
+                config.output_prefix = str(tmp_path / f"{step}-{int(replay)}")
+                submitted = invoke(
+                    worker,
+                    lambda: launch(worker, handle, scan, config),
+                    config,
+                    devices,
+                    (138,),
+                    timeout=2400,
+                    replay=replay,
+                )
+                for child, args in enumerate(submitted):
+                    check_scan_args(scan, child, args)
+                current = _check_public_headers(worker, scan, data, mode)
+                assert current == originals.setdefault(name, current)
+            previous = scan
+        assert {name: len(set(sites)) for name, sites in locations.items()} == {"selection_fa": 80, "cand_pool": 120}
+        assert originals["long"] != originals["short"] and originals["full"] != originals["sparse"]
+        worker.unregister(handle)
+        previous.batch.close()
+        assert not worker._fixed_allocations
+    finally:
+        worker.close()

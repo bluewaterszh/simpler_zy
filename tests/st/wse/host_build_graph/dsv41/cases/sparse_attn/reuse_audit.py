@@ -12,6 +12,7 @@ import json
 import struct
 from collections import Counter
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
@@ -26,7 +27,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.measurement import collect
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_cache_readers, read
 from tests.st.wse.host_build_graph.dsv41.cases.common.resource_audit import Frame
 from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import native_span
-from tests.st.wse.host_build_graph.dsv41.common.topology import FA_GROUPS
+from tests.st.wse.host_build_graph.dsv41.common.topology import FA_GROUPS, LI_GROUPS
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn import program
 
 
@@ -245,6 +246,77 @@ def check_scan_args(scan, child, task):
         assert native_span(task.tensor(5 * local)) == (arena.address.base, arena.nbytes)
         for field in range(5):
             _physical(scan.batch.worker, task.tensor(5 * local + field), scan.device_ids[child], core)
+
+
+def _targets(scan, token):
+    group = LI_GROUPS[token]
+    for name, field in (("selected_positions", 26), ("candidate_blocks", 30)):
+        roots = scan.output_addresses[name]
+        if not roots:
+            continue
+        root = roots[group[0]]
+        if field == 26 and "selection_fa" in scan.outputs:
+            receivers = [scan.outputs["selection_fa"][token, i // 5, i % 5] for i in range(10)]
+        elif field == 30 and "cand_pool" in scan.outputs:
+            receivers = [scan.outputs["cand_pool"][owner] for owner in group]
+        else:
+            receivers = [root]
+        assert receivers[0] is root
+        for ep in receivers:
+            yield ep, root, field
+
+
+def _check_publication(worker, arena, target, root, field, live, offset):
+    window = worker.device_memory(worker_id=target.child).get_base_addr(coreid=target.core)
+    assert target.address.base == window.base + offset
+    words = read(worker, arena.slice(0, 128), "<u4", (32,))
+    if target.address.identity == arena.address.identity:
+        assert arena.address.base == window.base and offset >= 128
+        assert offset + target.nbytes <= arena.nbytes
+        assert all(int(words[i]) >= offset + target.nbytes for i in (*range(13, 20), 21, 22, 23, 24, 26, 30))
+    expected = [target] if target is root else [target, root]
+    size = 40 * len(expected)
+    raw = read(worker, arena.slice(int(words[field]), size), "u1", (size,))
+    for i, ep in enumerate(expected):
+        assert struct.unpack_from("<QQQIIII", raw, i * 40) == (ep.address.base, 0, live, ep.device_id, ep.core, 1, 0)
+
+
+def check_scan_headers(worker, scan, inputs, prepared, *, base=0):
+    """Reconcile each mutable prefix, the uploaded -1 tail and the real peer descriptors."""
+    writes = Counter((r["owner"], r["core"], r["offset"], r["nbytes"]) for r in prepared.runtime_writes)
+    initial = Counter((r["owner"], r["core"], r["offset"], r["nbytes"], r["sha256"]) for r in prepared.initializers)
+    fixed = "selection_fa" in scan.outputs
+    regions, prefixes, protected = {}, {}, []
+    for token in range(8):
+        visible = (inputs["start"] + token + 1) // inputs["ratio"]
+        arenas = {(ep.device_id, ep.core): ep for (t, _), ep in scan.arenas.items() if t == token}
+        for target, root, field in _targets(scan, token):
+            capacity = 512 if field == 26 else 2048
+            live = 4 * (1 + min(capacity, visible if field == 26 else (visible + 7) // 8))
+            assert target.nbytes == 4 * (capacity + 1)
+            key = target.device_id, target.core
+            if fixed:
+                offset = base + 128 if field == 26 else inputs.get("candidate_offset", base + 2304)
+                _check_publication(worker, arenas[key], target, root, field, live, offset)
+                regions[target.address.base] = target.nbytes
+                prefixes[target.address.base] = live
+            else:
+                window = worker.device_memory(worker_id=target.child).get_base_addr(coreid=target.core)
+                offset = target.address.base - window.base
+            where = repr(target.address.identity), f"{key[0]}/{key[1]}"
+            assert writes[(*where, offset, live)] == 1
+            if live < target.nbytes:
+                size = target.nbytes - live
+                tail = target.slice(live, size)
+                assert initial[(*where, offset + live, size, sha256(b"\xff" * size).hexdigest())] == 1
+                assert np.all(read(worker, tail, "<i4", (size // 4,)) == -1)
+                if fixed:
+                    protected.append((tail.address, size))
+    assert {r.starts[0]: r.size for r in scan.fixed_regions} == regions
+    assert {r.starts[0]: r.size for r in scan.fixed_writes} == prefixes
+    assert len(scan.fixed_writes) == len(scan.fixed_regions) == len(prefixes)
+    assert [r.starts for r in scan.fixed_writes] == [r.starts for r in scan.fixed_regions]
+    check_cache_readers(worker, protected)
 
 
 def check_candidate_segments(worker, scan, *, require_moved):

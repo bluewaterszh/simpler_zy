@@ -54,12 +54,15 @@ The L20 Compressor writes the main KV pool. The K pipeline publishes index
 pages before Scan. The original selection and candidate owners retain
 their fixed terminal storage. All fifteen stripes join the publication
 barriers in [publish_selection_fa](../../common/selection_fa.h). Rank
-zero supplies its own header and ranks 1 through 9 gather 2052 bytes each.
+zero supplies its own header and ranks 1 through 9 gather the count and
+up to 512 valid IDs. Preparation places the static `-1` tail directly at
+each destination. The complete public extent stays 2052 bytes.
 Each of the eighty local headers is checked against its query root.
 
 In L20 the eight ordered candidate roots are also the final local copies.
-The same publication round delivers the full 8196-byte header to the
-remaining 112 Cores. [Sparse attention](../sparse_attn/tensor-shapes.md)
+The same publication round delivers the count and the valid block IDs to
+the remaining 112 Cores. Static padding completes each 8196-byte header.
+[Sparse attention](../sparse_attn/tensor-shapes.md)
 (ID 134) consumes Scan's real selection headers in the same graph.
 The main pool remains live through the final cache consumer.
 
@@ -67,6 +70,12 @@ Without a placement override, Host inputs place the eight K and scale
 replicas on the largest jointly consumed ranges. A score stripe can move
 within its token group. The fixed output root and receiver positions
 stay in logical order, independently of the scoring order.
+
+For zero-base standalone Scan, the frame starts with the original
+128-byte control record. Selection receivers keep their headers at
++128 bytes and a root with no explicit candidate offset stores its block
+header at +2304 bytes. The tables, scoring and merge fields follow these
+outputs. A conflicting allocation fails before the first upload.
 
 Standalone cases check position and candidate headers against independent
 scores. Every scan weight is checked exactly and again by the logical

@@ -11,7 +11,7 @@
 
 from dataclasses import dataclass, field
 
-from .....common.index_scan_inputs import SELECTION
+from .....common.index_scan_inputs import CAND_POOL, SELECTION
 from .....common.topology import LI_GROUPS
 
 STRIPES = 15
@@ -37,6 +37,12 @@ SCRATCH_BYTES = {128: 31232, 1024: 40448, 8192: 112128, 16384: 194048}
 
 def align(n, boundary=512):
     return (n + boundary - 1) // boundary * boundary
+
+
+def header_bytes(visible, *, blocks=False):
+    """Bytes the device can change, including the count word."""
+    count = min(CAND_POOL - 1, (visible + 7) // 8) if blocks else min(SELECTION - 1, visible)
+    return 4 * (count + 1)
 
 
 def sentinel_offset(capacity):
