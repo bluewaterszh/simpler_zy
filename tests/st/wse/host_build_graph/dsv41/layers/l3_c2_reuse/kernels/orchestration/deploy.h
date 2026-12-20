@@ -26,7 +26,14 @@ tail(orchestration::Composition &graph, const ChipTaskArgs &root, const orchestr
     auto mixed = paged_bindings::hc_ffn(root);
     auto gate = paged_bindings::gate(root);
     auto ffn = paged_bindings::ffn(root);
-    return l0_swa::deploy_output_ffn(graph, {input->value, wo->value, mixed->value, gate->value, ffn->value}, result);
+    const auto done =
+        l0_swa::deploy_output_ffn(graph, {input->value, wo->value, mixed->value, gate->value, ffn->value}, result);
+#if DSV41_COMBINE
+    auto combine = paged_bindings::combine(root);
+    return graph.call(combine->value, ffn::deploy_combine, done);
+#else
+    return done;
+#endif
 }
 
 inline void deploy(orchestration::Composition &graph, const ChipTaskArgs &root) {

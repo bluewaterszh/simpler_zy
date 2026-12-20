@@ -55,6 +55,7 @@ def deploy_checked(deploy, worker, inputs, *, edge_placement=None, **kwargs):
     for layer, (prefix, args) in zip(layers, calls, strict=True):
         assert prefix == layer.capture_prefix + "-layer"
         values = inputs[layer.layer_contract["dsv41_layer"]] if hasattr(binding, "layers") else inputs
+        layer.actual_roots = args
         _audit_layer(layer, args, inputs=values, edge_placement=edge_placement)
     return binding
 
@@ -464,7 +465,10 @@ def verify_indexer(binding):
         assert key.rows == len(key.prefix) == len(compression.roots) == 8
         for rank, prefix in enumerate(key.prefix):
             latent = compression.fields[rank, "latent"]
-            assert latent.address.identity == prefix.address.identity and latent.address.base == prefix.base
+            # L20's private K allocation can retire before the chain is observed.
+            # FixedMemoryAddress records the original window and exact byte offset.
+            assert latent.address.identity == prefix.address.identity and latent.address == prefix.address
+            assert (prefix.child, prefix.device, prefix.core) == (0, binding.device_ids[0], rank)
             assert latent.nbytes == prefix.nbytes == 1024
             assert (latent.child, latent.core) == (0, rank)
         assert len(key.targets) == 8 and all(len(destinations) == 32 for destinations in key.targets)
@@ -518,7 +522,8 @@ def verify_c1_fetch(binding, layer, positions, pool, table):
                 source = fields["selection"]
                 assert source.nbytes == 2052 and (source.child, source.core) == (child, core)
                 assert source.device_id == binding.device_ids[child]
-                assert same_span(source, binding.outputs["selection_fa"][key])
+                selected = binding.resident_inputs if layer == 25 else binding.outputs
+                assert same_span(source, selected["selection_fa"][key])
                 np.testing.assert_array_equal(read(binding.worker, source, "<i4", (513,)), header)
             chunk = ids[(lane - 1) * 128 : lane * 128] if lane else ids[:0]
             receiver = "pages" in fields

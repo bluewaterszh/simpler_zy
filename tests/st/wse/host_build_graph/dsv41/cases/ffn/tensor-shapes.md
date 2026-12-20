@@ -41,9 +41,27 @@ for Combine uses ascending logical rank order. Each lane supplies
 one contiguous column interval to the root through `gather_rows`. Resident
 Down shards retain all C rows. For Combine,
 one PE per expert reads the Gate origin map once and packs the eight local
-rows in token order. Each of 80 Combine Cores gathers three routed
-`[8,64]` shards and its own 64 columns of the shared `[8,128]` shard.
-The same segment plan supplies the selections and residual inputs.
+rows in token order.
+
+When a layer publishes its output, K136 follows K244 in the same graph.
+Rank `r` executes on child `r % 4`, Core `r // 4`. All four PEs join the
+dense HC QA Group before consumption and after their final pipe drain.
+Each Core receives a 600-byte SRAM table in the layer initialization batch.
+It names three routed `[8,64]` shards, shared shard `r // 2` of shape
+`[8,128]`, eight ordered Gate selections, the HC residual, HC coefficients
+and the caller's `[8,3,64]` EP returns. Gate roots hold a complete gathered
+selection table. HC produces identical coefficients at every AllReduce
+participant. Each receiver uses its local replicas when present.
+
+Each PE handles tokens `pe` and `pe + 4` in Gate Top-6 order. It reads local
+rows directly. For peer rows it uses the shared indexed transfer into its
+unpublished output row. A shared expert row supplies only half `r % 2`.
+The PE loads the shared tiles before reusing the row for the HC residual.
+A Core without a local HC coefficient replica also needs a 96-byte row per
+PE until the residual computation finishes. Host EP returns occupy 3072
+bytes per Core. Resident returns keep their original views. The published
+outputs are contiguous BF16 `x[8,4,64]` and FP32 `pre_mix[8,4]` on each
+of the 80 hidden owners.
 
 The four H gathers read immutable Up shards and write separate expert fields.
 Together they cover all 480 PEs, as do the four Down publications. Each set of

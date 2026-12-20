@@ -86,7 +86,19 @@ def check_pages(worker, inputs, devices, *, writes=()):
     count = inputs["page_count"]
     if type(count) is not int or count <= 0:
         raise ValueError("invalid page table extent")
-    _local_endpoints(worker, devices, inputs, pages, 4 * count, "pages", writes)
+    if isinstance(inputs.get("pool"), dict):
+        # Resident calls keep exactly the prefixes consumed by the L20 reader pairs.
+        if count != 2 or set(pages) != {(t, 0, 1) for t in range(8)}:
+            raise ValueError("short-history pages require eight primary readers")
+        live = []
+        for key, ep in pages.items():
+            site = divmod(FA_GROUPS[2 * key[0]][1], 30)
+            if not isinstance(ep, Endpoint) or (ep.child, ep.core) != site or ep.nbytes != 4:
+                raise ValueError("resident page prefix does not belong to the primary")
+            live.append((f"pages{key}", ep))
+        host_binding.validate(require_die(worker, devices), devices, live=live, writes=writes)
+    else:
+        _local_endpoints(worker, devices, inputs, pages, 4 * count, "pages", writes)
 
 
 @dataclass(frozen=True)
@@ -503,6 +515,10 @@ def _store_window(plan, extra, static, allocate, unused):
 def fields(batch, inputs, devices, cores, memories, workspace, *, fixed):
     source, slots, sink, table, sel = _inputs(batch, inputs, devices, memories)
     plans, rows, sizes, roles = _plan(batch, inputs, devices, cores, sel, table, fixed)
+    if "page_bindings" in inputs and source.producer is not None:
+        readers = {key: 4 * plan["metadata"][3] for key, plan in plans.items() if plan["metadata"][3]}
+        if readers != {key: ep.nbytes for key, ep in inputs["page_bindings"].items()}:
+            raise ValueError("resident prefixes differ from the actual compressed readers")
     frames, cleanup = allocate_frames(batch, memories, rows, sizes)
     roots = _roots(batch, source, cleanup, memories, sel)
     spaces = {(t, h, lane): frames[t // 2][10 * (t % 2) + 5 * h + lane] for t, h, lane in _keys()}

@@ -32,7 +32,6 @@ from ..sources import ENGRAM_LAYERS
 from .kernels.orchestration import deploy as binding_api
 from .kernels.orchestration.deploy import (
     FRONT_GROUPS,
-    OFFSETS,
     output_bindings,
     validate_stage_placements,
 )
@@ -87,10 +86,10 @@ class Binding:
 
 @dataclass(kw_only=True)
 class MixedBinding(Binding):
-    """External cache and Combine operations also use fixed GM and SRAM offsets."""
+    """External cache and selection records use fixed GM and SRAM offsets."""
 
     next_global_offset: int
-    stage_offsets: dict = field(default_factory=lambda: dict(OFFSETS))
+    stage_offsets: dict = field(default_factory=dict)
 
     def offset(self, name, default=None):
         value = self.stage_offsets.get(name, default)
@@ -127,7 +126,7 @@ def create_binding(
     )
     if global_offset is None:
         return Binding(**fields)
-    offsets = dict(OFFSETS, **({} if stage_offsets is None else stage_offsets))
+    offsets = {} if stage_offsets is None else dict(stage_offsets)
     if any(type(value) is not int or value < 0 or value % 512 for value in offsets.values()):
         raise ValueError("stage bases must be nonnegative 512-byte SRAM offsets")
     return MixedBinding(**fields, next_global_offset=global_offset, stage_offsets=offsets)
@@ -165,12 +164,7 @@ def build_backbone(
         recipes_bf16=recipes_bf16,
         compensated_projection=compensated_projection,
     )
-    programs = {"_layer": descriptor}
-    if publish_layer_output:
-        programs["combine"] = ffn_program.build_combine(
-            platform, build_dir=Path(build_dir) / "combine", pto_isa_root=pto_isa_root
-        )
-    return programs
+    return {"_layer": descriptor}
 
 
 def _descriptor(built):
@@ -277,6 +271,21 @@ def prepare_output_ffn(binding, inputs, front, attention, *, wo_input_placement=
         device_ids=devices,
         batch=binding.batch,
     )
+    if inputs.get("publish_layer_output", False):
+        routes = gate_program.resident_outputs(routed)
+        routes["selection_replicas"] = tuple(routed["plans"][rank].endpoint("selected") for rank in (0, 30, 60))
+        combined = stages["combine"] = ffn_program.prepare_combine(
+            binding.batch,
+            ffn_program.combine_inputs(outputs),
+            routes,
+            hc_program.output_bindings(worker, mixed),
+            inputs["remote_expert_outputs"],
+            device_ids=devices,
+            group_id=front["hc"]["group_id"],
+        )
+        combined.validate()
+        binding.bindings.add("combine", combined.arguments)
+        binding.outputs.update(combined.outputs)
     return outputs
 
 
@@ -380,9 +389,17 @@ def checked_children(children):
 
 
 def layer_children(built, bindings, header, children):
-    """Only compile and bind K104 when the selected layer executes Engram."""
+    """Specialize the root for the actual Engram and Combine branches."""
     active = "engram" in bindings.records
-    (header.parent / "layer_features.h").write_text(f"#pragma once\n#define DSV41_ENGRAM {int(active)}\n")
+    publish = "combine" in bindings.records
+    (header.parent / "layer_features.h").write_text(
+        f"#pragma once\n#define DSV41_ENGRAM {int(active)}\n#define DSV41_COMBINE {int(publish)}\n"
+    )
+    if publish:
+        core = ffn_program.build_combine_core(
+            built.platform, build_dir=header.parent / "combine", pto_isa_root=built.pto_isa_root
+        )
+        children = [*children, (136, core)]
     if active:
         child = engram_program.build_core(
             built.platform, build_dir=header.parent / "engram", pto_isa_root=built.pto_isa_root
@@ -531,42 +548,7 @@ def output_ffn(binding, inputs, *, observe_dispatch=False):
         binding_api.bind_output_ffn(binding)
     _submit(binding, compile_output_ffn(binding.built, binding.bindings), "output_ffn")
     output_bindings(binding, observe_dispatch=observe_dispatch)
-    _combine(binding, inputs)
     return binding.outputs
-
-
-def _combine(binding, inputs):
-    if inputs.get("publish_layer_output", False):
-        combined = ffn_program.prepare_combine(
-            binding.worker,
-            ffn_program.combine_inputs(binding.stages["ffn"]),
-            gate_program.resident_outputs(binding.stages["gate"]),
-            hc_program.output_bindings(binding.worker, binding.stages["hc_ffn"]),
-            inputs["remote_expert_outputs"],
-            sram_offset=binding.offset("combine"),
-            global_offset=binding.next_global_offset,
-            device_ids=binding.device_ids,
-        )
-        binding.stages["combine"] = combined
-        binding.next_global_offset = combined.next_global_offset
-        built = (
-            binding.built["combine"]
-            if isinstance(binding.built, dict)
-            else ffn_program.build_combine(
-                binding.built.platform, build_dir=binding.build_dir / "combine", pto_isa_root=binding.pto_isa_root
-            )
-        )
-        handles = ffn_program.register_combine(binding.worker, built, combined)
-        config = stage_config(binding, "combine")
-        binding.calls.keep(*(h for group in handles.values() for h in group.values()))
-        complete(
-            binding,
-            binding.calls.submit(
-                lambda orch, _args, _config: ffn_program.launch_combine(combined, orch, handles, config)
-            ),
-            registrations=tuple(handle for group in handles.values() for handle in group.values()),
-        )
-        binding.outputs.update(combined.outputs)
 
 
 def deploy(
@@ -599,5 +581,4 @@ def deploy(
     _prepare_graph(binding, values)
     _submit(binding, compile(descriptor, binding.bindings, binding.stages))
     output_bindings(binding)
-    _combine(binding, values)
     return binding

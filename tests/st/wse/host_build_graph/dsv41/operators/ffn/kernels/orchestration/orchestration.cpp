@@ -16,11 +16,3 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     dsv41::orchestration::Composition graph;
     graph.call(args, dsv41::ffn::deploy);
 }
-
-extern "C" OrchestrationConfig aicpu_combine_config(const ChipTaskArgs &args) {
-    return {.expected_arg_count = 3 * args.scalar<unsigned>(0) + 6 + dsv41::CoreListWords};
-}
-extern "C" void aicpu_combine_entry(const ChipTaskArgs &args) {
-    dsv41::orchestration::Composition graph;
-    graph.call(args, dsv41::ffn::deploy_combine);
-}

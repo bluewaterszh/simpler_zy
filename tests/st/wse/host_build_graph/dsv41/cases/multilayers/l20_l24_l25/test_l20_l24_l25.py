@@ -47,14 +47,13 @@ def _check_candidates(producer, consumer, inputs):
     rows = incoming["cand_pool"]
     last = LI_GROUPS[0][-1]
     proof = producer.candidate_publication
-    plan = producer.stages["gen_cand_pool"]
-    roots = producer.stages["retrieve"].output_addresses["candidate_blocks"]
-    proof.check_plan(plan, roots)
-    redirects = list(plan.receivers)
-    owner, ref, dst, ((root, start, offset, n),) = redirects[last]
-    redirects[last] = (owner, ref, dst, ((root, start, offset, n - 4),))
-    with pytest.raises(ValueError, match="ordered root"):
-        proof.check_plan(replace(plan, receivers=tuple(redirects)), roots)
+    scan = producer.stages["retrieve"]
+    proof.check_plan(scan)
+    with (
+        patch.dict(scan.outputs["cand_pool"], {last: replace(rows[last], nbytes=rows[last].nbytes - 4)}),
+        pytest.raises(ValueError, match="ordered root"),
+    ):
+        proof.check_plan(scan)
     with (
         patch.object(worker, "copy_to", side_effect=AssertionError("candidate conflict reached upload")),
         patch.object(worker, "submit", side_effect=AssertionError("candidate conflict reached submit")),
@@ -67,7 +66,7 @@ def _check_candidates(producer, consumer, inputs):
                 upload(worker, rows[last].address, header.tobytes())
         mixed = dict(rows)
         mixed[last] = replace(rows[last])
-        for bad in (dict(cand_pool=mixed), dict(completion=producer.runs[-2])):
+        for bad in (dict(cand_pool=mixed), dict(completion=consumer.completion)):
             with pytest.raises(ValueError, match="successful ordered publication"):
                 l24.deploy(
                     worker,
@@ -92,14 +91,22 @@ def _check_page_and_selection_lifetime(chain, inputs):
     pages = prior["page_bindings"]
     selection = incoming["selection_fa"]
     changed = dict(pages)
-    changed[key] = replace(pages[key])
+    page_key = (7, 0, 1)
+    changed[page_key] = replace(pages[page_key])
     with (
         patch.object(worker, "copy_to", side_effect=AssertionError("unexpected C1 upload")),
         patch.object(worker, "submit", side_effect=AssertionError("unexpected C1 submission")),
     ):
+        full_table = chain.layers[20].outputs["main_cache"]["pages"]["endpoints"][7]
+        assert full_table.nbytes == 8 and pages[page_key].nbytes == 4
         for row in ([1, 0], [0, 1]):
+            payload = np.asarray(row, "<u4").tobytes()
             with pytest.raises(ValueError, match="overlaps retained"):
-                upload(worker, pages[key].address, np.asarray(row, "<u4").tobytes())
+                upload(worker, full_table.address, payload)
+            with pytest.raises(ValueError, match="overlaps retained"):
+                upload(worker, pages[page_key].address, payload[:4])
+            with pytest.raises(ValueError, match="exceeds its original fixed backing"):
+                upload(worker, pages[page_key].address, payload)
         with pytest.raises(ValueError, match="overlaps retained"):
             upload(worker, selection[key].address, bytes(2052))
         with pytest.raises(ValueError, match="external page bindings"):
@@ -115,7 +122,7 @@ def _check_page_and_selection_lifetime(chain, inputs):
         for bad, reason in (
             (dict(page_bindings=changed), "external page bindings"),
             (dict(selection_fa=replaced), "completed L24 publication"),
-            (dict(completion=producer.runs[-2]), "completed L24 publication"),
+            (dict(completion=consumer.completion), "completed L24 publication"),
         ):
             with pytest.raises(ValueError, match=reason):
                 l25.deploy(

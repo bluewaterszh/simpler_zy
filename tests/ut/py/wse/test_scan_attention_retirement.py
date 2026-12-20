@@ -214,7 +214,6 @@ def test_edge_retirement(tmp_path, outcome):
         with (
             patch.object(program, "require_die", return_value=(memory,)),
             patch.object(program.edge, "reserve_sources", return_value=sources),
-            patch.object(program, "_combine"),
             patch.object(program, "_prepare", prepare),
             patch.object(program, "_compile", return_value=object()),
             patch.object(program, "output_bindings"),

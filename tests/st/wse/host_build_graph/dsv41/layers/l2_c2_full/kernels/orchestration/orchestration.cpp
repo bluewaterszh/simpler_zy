@@ -78,5 +78,12 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     auto mixed = l2_bindings::hc_ffn(root);
     auto gate = l2_bindings::gate(root);
     auto ffn = l2_bindings::ffn(root);
-    l0_swa::deploy_output_ffn(graph, {input->value, wo->value, mixed->value, gate->value, ffn->value}, attention);
+    const auto done =
+        l0_swa::deploy_output_ffn(graph, {input->value, wo->value, mixed->value, gate->value, ffn->value}, attention);
+#if DSV41_COMBINE
+    auto combine = l2_bindings::combine(root);
+    graph.call(combine->value, ffn::deploy_combine, done);
+#else
+    (void)done;
+#endif
 }

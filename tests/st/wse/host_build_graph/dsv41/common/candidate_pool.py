@@ -80,27 +80,29 @@ class Publication:
         self.owner = successor
         self.reader = None
 
-    def initialize_pages(self, table, endpoints, upload):
-        """Publish the ordered L20 table to all attention lanes under one reservation."""
+    def retain_pages(self, table):
+        """Retain the completed producer's reader prefixes across both downstream calls."""
         worker = self.binding.worker
         self.held.require_published(worker)
-        payload = table.tobytes()
-        if self.pages or self.completed is None or payload != self.table or set(endpoints) != set(_lanes()):
+        if self.pages or self.completed is None or table.tobytes() != self.table:
             raise ValueError("external C1 pages differ from the original ordered table")
+        indexed = self.binding.indexed
+        fa = indexed.attention
+        pages = {key: row["pages"] for key, row in fa["endpoints"].items() if "pages" in row}
+        if self.start != 8 or set(pages) != {(t, 0, 1) for t in range(8)}:
+            raise ValueError("short-history C1 requires exactly one primary page reader per token")
+        self.main_owner = indexed.cache.sources.main
+        self.main_owner.require_published(worker)
+        shared = {ep.address.base for ep in indexed.cache.main_cache["pages"]["endpoints"].values()}
         regions = []
-        for key in _lanes():
-            ep = endpoints[key]
-            _check_lane(ep, key, self.devices, len(payload))
-            regions.append(storage.region("C1 external pages", ep.address, ep.nbytes))
-        with ExitStack() as pending:
-            held = storage.Reservation(worker, regions, publications=1)
-            pending.callback(held.close)
-            with held.writer(regions) as permit:
-                for key in _lanes():
-                    upload(worker, endpoints[key].address, payload, permit=permit)
-            self.page_owner = held
-            self.pages = dict(endpoints)
-            self.stack.callback(pending.pop_all().close)
+        for key, ep in pages.items():
+            _check_lane(ep, key, self.devices, 4)
+            if ep.address.base not in shared:
+                regions.append(storage.region("C1 external pages", ep.address, ep.nbytes))
+        self.page_owner = storage.Reservation(worker, regions)
+        self.stack.callback(self.page_owner.close)
+        self.pages = pages
+        return dict(pages)
 
     def verify_pages(self, worker, inputs):
         self.held.require_published(worker)
@@ -130,6 +132,7 @@ class Publication:
                 or any(pages[key] is not ep for key, ep in self.pages.items())
             ):
                 raise ValueError("C1 external page bindings differ from their successful publication")
+            self.main_owner.require_published(worker)
             self.page_owner.require_published(worker)
 
     def check_plan(self, scan):

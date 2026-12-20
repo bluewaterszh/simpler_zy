@@ -7,9 +7,11 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Fixed cross-layer SRAM windows protected before dynamic stage allocation."""
+"""Disjoint resident destinations, separate from the allocator's ordinary low addresses."""
 
-from .....layers.fixed_frames import STAGE_BYTES
+from .....common.topology import FA_GROUPS
+from .....layers.l2_c2_full.kernels.orchestration.deploy import _cache_sizes
+from .....operators.retrieval.kernels.orchestration.layout import HEADER
 
 CODE_OFFSET = 0x6000000
 STACK_OFFSET = 0x6200000
@@ -17,19 +19,25 @@ STACK_BYTES = 0x10000
 ALIGNMENT = 512
 
 
-def allocate():
-    """Return three independent 512-byte-aligned sets of component arenas."""
-    cursor, offsets, ledger = ALIGNMENT, {}, []
-    for layer in (20, 24, 25):
-        offsets[layer] = {}
-        for name, nbytes in STAGE_BYTES[layer].items():
-            cursor = (cursor + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
-            offsets[layer][name] = cursor
-            reserved = (nbytes + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
-            ledger.append(
-                dict(layer=layer, stage=name, offset=cursor, nbytes=nbytes, reserved=reserved, end=cursor + nbytes)
-            )
-            cursor += reserved
+def allocate(inputs):
+    """Reserve only the cache, candidate and selection sites used after a layer returns."""
+    cursor, offsets, ledger = 64 << 20, {20: {}, 24: {}, 25: {}}, []
+    cache = tuple(range(8))
+    attention = tuple(owner for group in FA_GROUPS for owner in group)
+
+    def reserve(layer, name, size, owners, *, displacement=0):
+        nonlocal cursor
+        offsets[layer][name] = cursor
+        start = cursor + displacement
+        end = start + size
+        ledger.append(dict(layer=layer, stage=name, offset=start, nbytes=size, end=end, owners=owners))
+        cursor = (end + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
+
+    for name, nbytes in _cache_sizes(inputs).items():
+        reserve(20, name, nbytes, cache)
+    reserve(20, "cand_pool", 2049 * 4, tuple(range(120)))
+    for layer in (20, 24):
+        reserve(layer, "retrieve", 513 * 4, attention, displacement=HEADER)
     if cursor > CODE_OFFSET:
         raise ValueError("resident multi-layer data exceeds the original application code boundary")
     return offsets, tuple(ledger), cursor

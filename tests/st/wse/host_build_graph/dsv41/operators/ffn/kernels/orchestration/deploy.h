@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <vector>
 #include "layout.h"
-#include "../../../../common/core_placement.h"
 #include "../../../../common/orchestration/composition.h"
 #include <algorithm>
 #include <array>
@@ -63,32 +62,50 @@ inline void deploy(const ChipTaskArgs &args) {
     invocation.launch_spec.set_require_sync_start(true);
     orchestration::submit(244, invocation, launch);
 }
-}  // namespace dsv41::ffn
-namespace dsv41::ffn {
+
 inline void deploy_combine(const ChipTaskArgs &args) {
-    const unsigned count = args.scalar<unsigned>(0), entry = args.scalar<unsigned>(1), slot = args.scalar<unsigned>(2),
-                   capacity = args.scalar<unsigned>(3), barriers = args.scalar<unsigned>(4);
-    if (!count || count > 30) __builtin_trap();
-    const auto device = rt_wse_device_id();
-    const dsv41::CoreList cores(args, 5);
-    if (entry != 136 || barriers) throw std::invalid_argument("combine invocation contract");
-    CoreTaskArgs blocks[30];
+    constexpr unsigned devices = 4, blocks = 20;
+    if (args.tensor_count() != 2 * blocks || args.scalar_count() != devices + 2)
+        throw std::invalid_argument("Combine ABI");
+    const auto child = args.scalar<unsigned>(0), group = args.scalar<unsigned>(1 + devices);
+    if (child >= devices || args.scalar<unsigned>(1 + child) != rt_wse_device_id() || group >= 8)
+        throw std::invalid_argument("Combine placement or Group");
+
+    std::array<CoreTaskArgs, blocks> tasks;
+    std::array<simpler::hbg::Tensor, 2 * blocks> views;
+    std::vector<wse::GroupMember> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    if (barriers) launch.group_ids = {0, 1, 2, 3};
-    for (unsigned i = 0; i < count; ++i) {
-        blocks[i].add_inout(args.tensor(3 * i).ref());
-        blocks[i].add_input(args.tensor(3 * i + 1).ref());
-        blocks[i].add_input(args.tensor(3 * i + 2).ref());
-        blocks[i].add_input(args.tensor(3 * count).ref());
-        blocks[i].add_scalar(entry, device, slot, capacity);
-        launch.placement.emplace_back(cores.core_at(i));
-        launch.block_args.push_back(&blocks[i]);
+    launch.group_ids = {group};
+    for (unsigned rank = 0; rank < blocks * devices; ++rank) {
+        // HC QA consumes the result on child rank % 4, physical Core rank / 4.
+        const unsigned owner = rank % devices, core = rank / devices;
+        const auto device = args.scalar<unsigned>(1 + owner);
+        for (unsigned pe = 0; pe < 4; ++pe)
+            members.push_back({device, core, pe});
+        if (owner != child) continue;
+        const auto index = 2 * core;
+        auto &frame = views[index];
+        auto &table = views[index + 1];
+        frame = args.tensor(index).ref();
+        table = args.tensor(index + 1).ref();
+        if (args.tag(index) != TensorArgType::INOUT || args.tag(index + 1) != TensorArgType::INPUT ||
+            frame.ndims != 1 || table.ndims != 1 || !frame.is_contiguous || !table.is_contiguous ||
+            frame.dtype != DataType::UINT8 || table.dtype != DataType::UINT8 ||
+            table.nbytes() != sizeof(CombineSources) ||
+            (frame.nbytes() != OutputBytes && frame.nbytes() != OutputBytes + CoefficientScratch))
+            throw std::invalid_argument("Combine frame or source table");
+        frame.manual_dep = table.manual_dep = true;
+        tasks[core].add_inout(frame);
+        tasks[core].add_input(table);
+        tasks[core].add_scalar(rank, device, group);
+        launch.placement.emplace_back(core);
+        launch.block_args.push_back(&tasks[core]);
     }
+    orchestration::define_group(group, members, true);
     CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(count);
-    if (barriers) invocation.launch_spec.set_require_sync_start(true);
+    invocation.launch_spec.set_block_num(blocks);
+    invocation.launch_spec.set_require_sync_start(true);
     orchestration::submit(136, invocation, launch);
 }
-
 }  // namespace dsv41::ffn

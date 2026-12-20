@@ -10,6 +10,8 @@
  */
 #pragma once
 #include <cstdint>
+#include <type_traits>
+#include "../../../../common/peer_binding.h"
 namespace dsv41::ffn {
 struct Layout {
     uint32_t gate_w, gate_s, up_w, up_s, hidden;
@@ -18,4 +20,13 @@ struct Layout {
     } slots[4];
 };
 static_assert(sizeof(Layout) == 49 * 4);
+
+struct CombineSources {
+    peer::Endpoint packed[4], selection[8], post_z, coefficients, remote;
+};
+static_assert(std::is_standard_layout_v<CombineSources> && std::is_trivially_copyable_v<CombineSources>);
+static_assert(sizeof(CombineSources) == 15 * sizeof(peer::Endpoint));
+inline constexpr unsigned XBytes = 8 * 4 * 64 * 2;
+inline constexpr unsigned OutputBytes = XBytes + 8 * 4 * sizeof(float);
+inline constexpr unsigned CoefficientScratch = 4 * 24 * sizeof(float);
 }  // namespace dsv41::ffn

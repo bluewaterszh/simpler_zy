@@ -16,9 +16,7 @@ from .....operators.hc_ffn import program as hc_ffn
 from .....operators.wo_input import program as wo_input
 from .....operators.wo_projection import program as wo
 
-MIB = 1024 * 1024
 FRONT_GROUPS = (2, 4, 7)
-OFFSETS = dict(combine=28 * MIB)
 
 
 def index_projection(inputs):

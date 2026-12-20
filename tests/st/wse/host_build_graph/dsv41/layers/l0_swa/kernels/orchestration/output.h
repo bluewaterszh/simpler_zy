@@ -12,6 +12,7 @@
 
 #include "output_chain.h"
 #include "bindings.h"
+#include "layer_features.h"
 
 namespace dsv41::l0_swa {
 inline orchestration::Tasks deploy_output_ffn(
@@ -22,6 +23,13 @@ inline orchestration::Tasks deploy_output_ffn(
     auto hc = l0_bindings::hc_ffn(args);
     auto gate = l0_bindings::gate(args);
     auto ffn = l0_bindings::ffn(args);
-    return deploy_output_ffn(graph, {input->value, wo->value, hc->value, gate->value, ffn->value}, attention);
+    const auto done =
+        deploy_output_ffn(graph, {input->value, wo->value, hc->value, gate->value, ffn->value}, attention);
+#if DSV41_COMBINE
+    auto combine = l0_bindings::combine(args);
+    return graph.call(combine->value, ffn::deploy_combine, done);
+#else
+    return done;
+#endif
 }
 }  // namespace dsv41::l0_swa

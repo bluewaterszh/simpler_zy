@@ -28,7 +28,6 @@ from ...operators.sparse_attn import program as attention
 from .. import index_project as index_qw
 from ..l0_swa.kernels.orchestration.deploy import index_projection, output_bindings
 from ..l0_swa.program import (
-    _combine,
     _validate_attention_residual,
     build_backbone,
     checked_children,
@@ -201,7 +200,6 @@ def _prepare_and_run(binding, inputs, placement):
     _execute(binding, prepared, handle)
     binding.calls.retire(handle)
     prepared.finish(binding)
-    _combine(binding, inputs)
 
 
 def deploy(

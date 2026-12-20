@@ -9,12 +9,15 @@
 
 """Bind local FFN weights, activation replicas and slot collectives."""
 
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 
 import numpy as np
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from .....common.deployment import EXPERT_UP, balanced_expert_placement, place_blocks
-from .....common.host_binding import validate
+from .....common import fixed_global_regions as storage
+from .....common.deployment import EXPERT_UP, allocate_frames, balanced_expert_placement, require_die
+from .....common.peer_binding import ENDPOINT_BYTES, prepare_sram_peers
 from .....common.role_frames import Frame, reserve
 from .....common.tensor_transfer import Endpoint
 
@@ -161,82 +164,155 @@ def prepare(batch, inputs, payload, capacity, device_ids, placement, pending):
 
 HIDDEN_OWNERS = 80
 WIDTH = 64
-SLOTS = 4
-TOKENS = LOCAL_TOKENS
+X_BYTES = LOCAL_TOKENS * 4 * WIDTH * 2
+MIX_BYTES = LOCAL_TOKENS * 4 * 4
+REMOTE_BYTES = LOCAL_TOKENS * 3 * WIDTH * 2
+COEFFICIENT_SCRATCH = 4 * 24 * 4
+TABLE_BYTES = (4 + LOCAL_TOKENS + 3) * ENDPOINT_BYTES
 
 
 @dataclass
 class CombineBinding:
-    capacity: int
-    arenas: tuple
-    metadata: tuple
+    batch: object
+    arguments: tuple
     outputs: dict
-    transfers: object
-    next_global_offset: int
+    cleanup: ExitStack
+    image: storage.Image
+    writes: tuple
+    original: tuple = field(init=False, repr=False)
+
+    def _signature(self):
+        return (
+            self.batch,
+            tuple(storage.arguments(args) for args in self.arguments),
+            tuple(self.outputs.items()),
+            self.image,
+            self.writes,
+        )
+
+    def __post_init__(self):
+        self.original = self._signature()
+
+    def validate(self):
+        if self.original != self._signature():
+            raise ValueError("Combine arguments or output owners changed after preparation")
+        self.image.require(self.batch.worker, 0)
+        storage.preflight(self.batch.worker, self.writes)
 
 
-def combine_layout():
-    sizes = dict(
-        sources=SLOTS * 8,
-        selection=TOKENS * 8,
-        remote=TOKENS * 3 * WIDTH * 2,
-        post_z=TOKENS * 4 * WIDTH * 2,
-        coefficients=TOKENS * 24 * 4,
-        x=TOKENS * 4 * WIDTH * 2,
-        pre_mix=TOKENS * 4 * 4,
-        selection_rows=TOKENS * 48,
+def _combine_sources(experts, routes, mixed, devices):
+    def checked(name, endpoints, count, size):
+        if len(endpoints) != count or any(
+            not isinstance(ep, Endpoint) or ep.nbytes != size or ep.device_id != devices[ep.child] for ep in endpoints
+        ):
+            raise ValueError(f"invalid Combine owner or extent for {name}")
+        return endpoints
+
+    packed = [
+        checked(
+            f"packed slot {i}", experts[f"slot{i}_result"], HIDDEN_OWNERS * WIDTH // stride, LOCAL_TOKENS * stride * 2
+        )
+        for i, stride in enumerate(DOWN_WIDTHS)
+    ]
+    selection = checked("selection", routes["selection"], LOCAL_TOKENS, 48)
+    roots = checked("selection replicas", routes["selection_replicas"], 3, LOCAL_TOKENS * 48)
+    post_z = checked("post_z", mixed["post_z"], HIDDEN_OWNERS, X_BYTES)
+    coefficients = checked("ffn_coeff", mixed["ffn_coeff"], HIDDEN_OWNERS, LOCAL_TOKENS * 24 * 4)
+    selected = {(ep.child, ep.core): ep for ep in roots}
+    local_coeff = {(ep.child, ep.core): ep for ep in coefficients}
+    if len(selected) != len(roots) or len(local_coeff) != HIDDEN_OWNERS:
+        raise ValueError("duplicate Combine replica owner")
+
+    sources = []
+    for rank in range(HIDDEN_OWNERS):
+        site = rank % 4, rank // 4
+        # Gate roots gather all eight tokens. HC FFN finalizes identical AllReduce coefficients on every HC site.
+        records = tuple(
+            ep if site == (ep.child, ep.core) or site not in selected else selected[site].slice(48 * t, 48)
+            for t, ep in enumerate(selection)
+        )
+        rows = tuple(slot[rank * WIDTH // stride] for slot, stride in zip(packed, DOWN_WIDTHS, strict=True))
+        sources.append((*rows, *records, post_z[rank], local_coeff.get(site, coefficients[rank])))
+    return sources
+
+
+def _view(batch, ep, shape=None, dtype=DataType.UINT8, *, borrowed=False):
+    operand = batch.view(
+        ep.tensor(shapes=shape, dtype=dtype), child=ep.child, core=ep.core, address=None if borrowed else ep.address
     )
-    for slot in range(SLOTS):
-        sizes[f"rows_{slot}"] = TOKENS * WIDTH * 2
-    offsets, cursor = {}, 0
-    for name, size in sizes.items():
-        cursor = (cursor + 511) // 512 * 512
-        offsets[name] = cursor
-        cursor += size
-    total = (cursor + 511) // 512 * 512
-    return sizes, offsets, total
+    if operand.device != ep.device_id:
+        raise ValueError("Combine Device differs from actual Worker mapping")
+    return operand
 
 
-def combine_frame_bytes():
-    """Include the seven metadata words and the reserved argument views in _launch."""
-    return combine_layout()[2] + 7 * 8 + 64 + 32
+def _source_views(batch, sources):
+    for ep, width in zip(sources[:4], DOWN_WIDTHS, strict=True):
+        yield _view(batch, ep, (LOCAL_TOKENS, width), DataType.BFLOAT16)
+    for ep in sources[4 : 4 + LOCAL_TOKENS]:
+        yield _view(batch, ep)
+    yield _view(batch, sources[-2], (LOCAL_TOKENS, 4, WIDTH), DataType.BFLOAT16)
+    yield _view(batch, sources[-1], (LOCAL_TOKENS, 24), DataType.FLOAT32)
 
 
-def combine_destinations(memories, device_ids, sram_offset, outputs, routes, mixed, remote, placement):
-    # The source combines into the first 80 hidden owners. Expert roots use
-    # another permutation, so a Down shard can be live on a different rank.
-    live = []
-    for slot in range(SLOTS):
-        live.extend((f"Down[{slot},{i}]", ep) for i, ep in enumerate(outputs[slot]))
-    live.extend(("selection", ep) for ep in routes["selection"])
-    for name in ("post_z", "ffn_coeff"):
-        live.extend((name, ep) for ep in mixed[name])
-    if not isinstance(remote, np.ndarray):
-        live.extend(("remote", ep) for ep in remote)
-    span = combine_frame_bytes()
-    frames = []
-    for child, core in place_blocks(((rank % 4, rank // 4) for rank in range(HIDDEN_OWNERS)), placement):
-        address = memories[child].get_base_addr(coreid=core) + sram_offset
-        frames.append(Endpoint(address, span, child, core, device_ids[child]))
-    validate(memories, device_ids, live=live, writes=[(f"combine[{i}]", ep) for i, ep in enumerate(frames)])
-    return frames
+def _ep_inputs(batch, remote, devices):
+    if len(remote) != HIDDEN_OWNERS:
+        raise ValueError("Combine requires 80 EP return shards")
+    if all(isinstance(shard, bytes) and len(shard) == REMOTE_BYTES for shard in remote):
+        return None
+    views = []
+    for ep in remote:
+        if not isinstance(ep, Endpoint) or ep.nbytes != REMOTE_BYTES or ep.device_id != devices[ep.child]:
+            raise ValueError("invalid Combine EP return endpoint")
+        views.append(_view(batch, ep, (LOCAL_TOKENS, 3, WIDTH), DataType.BFLOAT16, borrowed=True))
+        image = storage.Image(batch.worker, (storage.region("Combine EP return", ep.address, ep.nbytes),))
+        batch.callback(image.close)
+        image.retain(batch.worker, batch)
+    return views
 
 
-def combine_sources(outputs, routes, mixed, remote):
-    """Index each published shard once, including the shared expert's two-column-block shards."""
-    sources, indices = [], {}
-
-    def add(name, endpoints, count, width):
-        if len(endpoints) != count or any(ep.nbytes != width for ep in endpoints):
-            raise ValueError(f"invalid combine input extent for {name}")
-        indices[name] = len(sources)
-        sources.extend(endpoints)
-
-    for slot, stride in enumerate(DOWN_WIDTHS):
-        add(f"rows_{slot}", outputs[slot], HIDDEN_OWNERS * WIDTH // stride, TOKENS * stride * 2)
-    add("selection", routes["selection"], TOKENS, 48)
-    add("post_z", mixed["post_z"], HIDDEN_OWNERS, TOKENS * 4 * WIDTH * 2)
-    add("ffn_coeff", mixed["ffn_coeff"], HIDDEN_OWNERS, TOKENS * 24 * 4)
-    if not isinstance(remote, np.ndarray):
-        add("remote", remote, HIDDEN_OWNERS, TOKENS * 3 * WIDTH * 2)
-    return sources, indices
+def bind_combine(batch, experts, routes, mixed, remote, device_ids, group_id):
+    if type(group_id) is not int or group_id not in range(8):
+        raise ValueError("Combine requires the dense HC QA Group")
+    devices = tuple(device_ids)
+    memories = require_die(batch.worker, devices)
+    sources = _combine_sources(experts, routes, mixed, devices)
+    ep_inputs = _ep_inputs(batch, remote, devices)
+    lengths = [
+        X_BYTES + MIX_BYTES + (0 if (fields[-1].child, fields[-1].core) == (r % 4, r // 4) else COEFFICIENT_SCRATCH)
+        for r, fields in enumerate(sources)
+    ]
+    sizes = [n + TABLE_BYTES + (REMOTE_BYTES if ep_inputs is None else 0) for n in lengths]
+    windows, cleanup = allocate_frames(
+        batch, memories, [range(HIDDEN_OWNERS // 4)] * 4, [sizes[child::4] for child in range(4)]
+    )
+    calls = tuple(TaskArgs() for _ in devices)
+    outputs = {"x": [], "pre_mix": []}
+    stable, writes = [], []
+    for rank, fields in enumerate(sources):
+        child, core = rank % 4, rank // 4
+        address = windows[child][core]
+        arena = Endpoint(address, sizes[rank], child, core, devices[child])
+        frame = _view(batch, arena.slice(0, lengths[rank]))
+        batch.runtime_write(frame)
+        writes.append(storage.region("Combine frame", address, frame.nbytes))
+        outputs["x"].append(arena.slice(0, X_BYTES))
+        outputs["pre_mix"].append(arena.slice(X_BYTES, MIX_BYTES))
+        if ep_inputs is None:
+            ep = arena.slice(frame.nbytes, REMOTE_BYTES)
+            expert = _view(batch, ep, (LOCAL_TOKENS, 3, WIDTH), DataType.BFLOAT16)
+            batch.write(expert, remote[rank])
+        else:
+            expert = ep_inputs[rank]
+        table = _view(batch, arena.slice(arena.nbytes - TABLE_BYTES, TABLE_BYTES))
+        peers = prepare_sram_peers(
+            batch, name="Combine", sources=(*_source_views(batch, fields), expert), targets=(table,)
+        )
+        stable.append(storage.region("Combine static", address + frame.nbytes, arena.nbytes - frame.nbytes))
+        calls[child].add_tensor(frame.tensor, TensorArgType.INOUT)
+        calls[child].add_tensor(peers.endpoints[0], TensorArgType.INPUT)
+    for child, args in enumerate(calls):
+        for scalar in (child, *devices, group_id):
+            args.add_scalar(scalar)
+    image = storage.Image(batch.worker, stable, batch=batch)
+    storage.activate_batch(batch, (image,))
+    return CombineBinding(batch, calls, {k: tuple(v) for k, v in outputs.items()}, cleanup, image, tuple(writes))
