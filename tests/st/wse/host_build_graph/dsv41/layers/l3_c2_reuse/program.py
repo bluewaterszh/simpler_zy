@@ -67,7 +67,7 @@ def register_layer(binding, tasks, source, *, children=None):
     return handle
 
 
-def execute_reuse(binding, inputs, sources):
+def execute_reuse(binding, inputs, sources, *, observe_dispatch=False):
     worker = binding.worker
     with SramBinding(worker) as batch:
         binding.batch = batch
@@ -83,9 +83,7 @@ def execute_reuse(binding, inputs, sources):
 
     run = batch.launch(worker, root)
     binding.complete(run, registrations=(handle,), retry_timeout=True)
-    output_bindings(
-        binding, observe_dispatch=inputs["options"]["layer"] == 25 and not inputs.get("publish_layer_output", False)
-    )
+    output_bindings(binding, observe_dispatch=observe_dispatch)
 
 
 def deploy(

@@ -119,14 +119,14 @@ class Binding:
         self.revision = self.generation.revision if self.generation is not None else 0
         self.original = self._signature()
 
-    def validate(self):
+    def validate(self, *, frame_owner=None):
         if self._signature() != self.original:
             raise ValueError("K changed its physical arguments or ordered transport")
         if self.targets and self.targets != index_target_spans(self.worker, self.cache, self.start, self.rows):
             raise ValueError("K writeback does not match the original ordered pages")
         if self.image is not None:
             self.image.require(self.worker, 0)
-            storage.preflight(self.worker, self.writes)
+            storage.check_frame_writes(self.worker, self.writes, frame_owner)
         if self.latent_image is not None:
             self.latent_image.require(self.worker, 1)
         if self.generation is not None:

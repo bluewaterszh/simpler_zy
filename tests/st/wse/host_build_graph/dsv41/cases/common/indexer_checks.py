@@ -236,8 +236,7 @@ def check_directory(raw, items):
     assert list(ENDPOINT.iter_unpack(raw)) == expected, "wrong Indexer physical endpoint or shard order"
 
 
-def _check_qw_tables(binding, counts):
-    worker = binding.root.batch.worker
+def check_qw_tables(worker, binding, counts):
     producer = binding.projection
     stages = {}
     for site, frame in producer.frames.items():
@@ -273,7 +272,10 @@ def _check_qw_tables(binding, counts):
         raw = read(worker, target, "u1", (target.nbytes,)).tobytes()
         check_directory(raw, expected)
         counts["directory"] += target.nbytes
-    assert counts["post_half"] == 974848 and counts["post_weight"] == 7616
+    consumers = {(ep.child, ep.core) for ep in binding.scan_inputs["scan_q"].values()}
+    assert len(consumers) == len(producer.tables)
+    assert counts["post_half"] == 128 * (64 * len(consumers) - len(consumers & {row[0] for row in stages.values()}))
+    assert counts["post_weight"] == 64 * (len(consumers) - int((weight.child, weight.core) in consumers))
 
 
 def _audit_tables(binding):
@@ -296,7 +298,8 @@ def _audit_tables(binding):
             counts["directory"] += table.nbytes
         assert not wanted
     if hasattr(binding, "projection"):
-        _check_qw_tables(binding, counts)
+        check_qw_tables(worker, binding, counts)
+        assert counts["post_half"] == 974848 and counts["post_weight"] == 7616
     return dict(counts)
 
 

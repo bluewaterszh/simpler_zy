@@ -52,7 +52,14 @@ def prepare_front(binding, inputs, *, scan_plan=None):
         *(_projection_rows(sites, set(pack[c][:16]) if pack else set()) for c, sites in enumerate(active)),
         strict=True,
     )
-    front = prepare_input_window(binding, inputs, group_ids=(3, 4, 7), query_cores=query, kv_cores=kv)
+    front = prepare_input_window(
+        binding,
+        inputs,
+        group_ids=(3, 4, 7),
+        query_cores=query,
+        kv_cores=kv,
+        window_rms_epsilon=1e-6 if inputs["options"]["layer"] == 25 else 1e-20,
+    )
     binding.bindings.add("front", front["bindings"])
     return front
 

@@ -68,6 +68,7 @@ class Sources:
         self.main = _hold(self.worker, main, self.reader, replacing=True, publications=2)
         self.index = _hold(self.worker, index, self.stack, replacing=True, publications=2)
         self.retained = [self.main, self.index]
+        self.frame_owner = None
         self.published = None
         self.terminals = None
         self.edge = None
@@ -136,7 +137,8 @@ def hold_frames(sources, scan, attention, tensors):
         areas[kind][identity] = _allocation(tensor)
     if set(areas[1]) != roots or set(areas[0]) | roots != scan_ids or set(areas[2]) != attention_ids:
         raise ValueError("missing Scan or attention allocation in the real dispatch")
-    sources.retained.append(_hold(worker, areas[3].values(), sources.stack))
+    sources.frame_owner = _hold(worker, areas[3].values(), sources.stack)
+    sources.retained.append(sources.frame_owner)
     return Frames(
         _hold(worker, areas[0].values(), scan.cleanup),
         _hold(worker, areas[1].values(), scan.terminals),

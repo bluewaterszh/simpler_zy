@@ -147,13 +147,13 @@ class Prepared:
     def addresses(self):
         return tuple(a.address for a in self.arenas)
 
-    def validate(self):
+    def validate(self, *, frame_owner=None):
         if self._signature() != self.original:
             raise ValueError("weights changed its prepared operands")
         self.image.require(self.worker, 0)
         if self.publication is not None:
             self.publication.require(self.worker)
-        storage.preflight(self.worker, self.writes)
+        storage.check_frame_writes(self.worker, self.writes, frame_owner)
         if self.transfers is not None:
             storage.preflight(self.worker, self.transfers.targets)
 

@@ -53,6 +53,7 @@ def run_with_worker(
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
+    config.enable_dep_gen = True
     binding = deploy_checked(
         program.deploy,
         worker,
@@ -83,7 +84,7 @@ def run_with_worker(
     failed = {name: result for name, result in checks.items() if not result["passed"]}
     if failed:
         raise AssertionError(json.dumps(failed, indent=2))
-    binding.completion.wait()
+    assert binding.completion.finalized and binding.calls.completed == (binding.completion,)
     topology = []
     for child, device in enumerate(binding.device_ids):
         memory = worker.device_memory(worker_id=child)

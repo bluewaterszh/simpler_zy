@@ -420,6 +420,28 @@ def preflight(worker, writes, *, permit=None, replacing=False, disjoint=False, u
         _affected(worker, writes, replacing=replacing)
 
 
+def check_frame_writes(worker, writes, owner):
+    """Verify the exact internal ranges when the enclosing layer has already claimed its frames."""
+    if owner is None:
+        preflight(worker, writes)
+        return
+    with _lock:
+        state = _session(worker)
+        state.require_ready()
+        if owner.worker() is not worker or owner not in state.retained:
+            raise ValueError("storage generation no longer live in this Worker")
+        if owner.writing is not None or owner.remaining != 0:
+            raise ValueError("frame publication is incomplete")
+        for region in writes:
+            for start in region.starts:
+                end = start + region.size
+                claim = _overlap(owner.index, start, end)
+                if claim is None or start < claim[0] or end > claim[1]:
+                    raise ValueError("kernel write is outside the owning layer frame")
+        _check_inflight(state, writes)
+        _affected(worker, writes)
+
+
 def stable_parts(regions, writes):
     """Keep immutable bytes of packed SRAM uploads, including guards and read-only padding."""
     if not writes:

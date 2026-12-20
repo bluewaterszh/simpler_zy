@@ -11,7 +11,7 @@
 
 import json
 import os
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from simpler_setup.tools.wse.barrier_records import associate, endpoint, read_records
@@ -20,33 +20,8 @@ from simpler_setup.tools.wse.memory_capture import dispatch_files
 from .graph_dependencies import assert_front_branch_independence, assert_layer_graph
 
 
-def _groups(path, *, entry=None):
-    folders = [
-        file.parent
-        for file in dispatch_files(path, "dispatch_identity.json")
-        if entry is None or json.loads(file.read_bytes())["callable_digest"] == entry.digest.hex()
-    ]
-    assert folders, f"no matching dispatches at {path}"
-    rows, headers, issues = read_records(
-        path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID")
-    )
-    kernels, _ = associate(rows, issues)
-    assert not issues and kernels, (path, issues)
-    assert len({header["owner_instance_id"] for header in headers.values()}) == 1
-    groups = defaultdict(list)
-    for begin, end in kernels.values():
-        groups[begin["run_id"], begin["task_slot"]].append((begin, end))
-    return groups
-
-
 def _members(devices, cores):
     return {(device, core, pe) for device in devices for core in cores for pe in range(4)}
-
-
-def _covers(group, expected):
-    return {endpoint(begin) for begin, _ in group} == expected and {
-        (begin["group_size"], begin["group_index"]) for begin, _ in group
-    } == {(4, child) for child in range(4)}
 
 
 def _bounds(records):
@@ -59,35 +34,6 @@ def _ordered(stages):
         if previous is not None:
             assert previous[1] <= begin, f"{name} began before all {previous[0]} PEs returned"
         previous = name, end
-
-
-def _stage(path, expected, *, terminal=False):
-    groups = _groups(path)
-    candidates = [groups[max(groups)]] if terminal else groups.values()
-    assert any(_covers(group, expected) for group in candidates), f"incomplete producer or consumer at {path}"
-    return path.name, _bounds([pair for group in groups.values() for pair in group])
-
-
-def _sequence(path, devices, phases):
-    """Match ordered full cohorts while allowing parallel publication batches between them."""
-    groups = _groups(path)
-    remaining = iter(sorted(groups.items()))
-    matched = []
-    for name, expected in phases:
-        for _, group in remaining:
-            cohort = (
-                _covers(group, expected)
-                if len({d for d, _, _ in expected}) == 4
-                else {endpoint(begin) for begin, _ in group} == expected
-                and all(begin["group_size"] == 1 for begin, _ in group)
-            )
-            if cohort and len(group) == len(expected):
-                matched.append((name, _bounds(group)))
-                break
-        else:
-            raise AssertionError(f"{path} missing {name} on {devices}")
-    _ordered(matched)
-    return path.name, _bounds([pair for group in groups.values() for pair in group])
 
 
 def check_projection(path, devices, *, binding, entry):
@@ -256,52 +202,149 @@ def _layer(binding, path):
     return path.name, _bounds(kernels.values())
 
 
-def check_layer(binding, layer, *, combine=False, replay=None):
-    if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1" or not binding.capture_prefix:
-        return
+def _paged_graph(binding, layer, folder, child, combine):
+    """Resolve real task IDs, including both K130 submissions, from each physical dispatch."""
+    doc = json.loads((folder / "deps.json").read_bytes())
+    assert_front_branch_independence(folder / "deps.json")
+    edges = {(str(e["pred"]), str(e["succ"])) for e in doc["edges"] if e["source"] == "explicit"}
+    ids, projected = {}, []
+    stages = binding.stages
+    core = stages["front"]["hc"]["cores"][child]
+    q = stages["front"]["qkv"]
+    kv = q["kv_cores"][child]
+    query = q["query_cores"][child]
+    orders = {
+        201: core,
+        229: tuple(core) + tuple(kv),
+        1: core,
+        14: core,
+        18: kv,
+        20: kv[:8],
+        17: query,
+        226: stages["front"]["qr_cores"][child],
+        216: range(30),
+        221: range(30),
+        134: stages["attention"]["cores"][child],
+        26: stages["wo_input"]["cores"][child][:16],
+        101: stages["wo_projection"]["cores"][child],
+        234: stages["hc_ffn"]["cores"][child],
+    }
+    for k, name in ((238, "gate"), (244, "ffn")):
+        orders[k] = [r % 30 for r in stages[name]["owners"] if r // 30 == child]
+    if layer in (20, 24):
+        scan = binding.indexed.scan
+        post = binding.indexed.index.scan_inputs["scan_q"]
+        orders.update(
+            {
+                "qb": query,
+                "post": [post[k].core for k in sorted(post) if post[k].child == child],
+                131: core,
+                138: [ep.core for ep in scan.arenas.values() if ep.child == child],
+            }
+        )
+    if layer == 20:
+        orders[60] = core
+        if not child:
+            orders[132] = stages["key"].cores
+    if combine:
+        orders[136] = range(20)
+    for task in doc["tasks"]:
+        (k,) = (k for k in task["kernel_ids"] if k >= 0)
+        tid = str(task["task_id"])
+        if k == 130:
+            projected.append(tid)
+        else:
+            k = 17 if k == 137 else k
+            assert k not in ids
+            ids[k] = tid
+    required = [
+        (201, 229),
+        (229, 1),
+        (1, 14),
+        (14, 226),
+        (226, 17),
+        (17, 216),
+        (229, 18),
+        (18, 20),
+        (20, 221),
+        (216, 134),
+        (221, 134),
+        (134, 26),
+        (26, 101),
+        (101, 234),
+        (234, 238),
+        (238, 244),
+    ]
+    if layer in (20, 24):
+        assert len(projected) == 2
+        (ids["qb"],) = (t for t in projected if (t, ids[216]) in edges)
+        (ids["post"],) = (t for t in projected if (ids[216], t) in edges)
+        required.extend([(201, 131), (226, "qb"), (131, 216), ("qb", 216), ("post", 138), (138, 134)])
+    if layer == 20:
+        required.extend([(201, 60)])
+        if not child:
+            required.extend([(60, 132), (132, 138)])
+        else:
+            required.append((60, 138))
+    if combine:
+        required.append((244, 136))
+    assert ids.keys() == orders.keys() and len(ids) == len(doc["tasks"])
+    for a, b in required:
+        assert (ids[a], ids[b]) in edges, (a, b)
+    for task in doc["tasks"]:
+        (k,) = (r for r, tid in ids.items() if tid == str(task["task_id"]))
+        assert task["block_num"] == len(orders[k]) == len(set(orders[k])), k
+    return {tid: (k, orders[k]) for k, tid in ids.items()}
+
+
+def _paged_layer(binding, layer, combine):
+    path = Path(binding.capture_prefix + "-layer")
+    folders = [p.parent for p in dispatch_files(path, "dispatch_identity.json")]
+    assert len(folders) == 4 and len(binding.runs) == 1
     devices = binding.device_ids
-    full = _members(devices, range(30))
-    dense = _members(devices, range(20))
-    attention = _members(devices, [core for core in range(30) if core % 3 != 2])
+    tasks = {}
+    calls = set()
+    for folder in folders:
+        dev = json.loads((folder / "wse_sram.json").read_bytes())["device_id"]
+        info = json.loads((folder / "dispatch_identity.json").read_bytes())
+        calls.add((info["owner_instance_id"], info["run_id"], info["task_slot"]))
+        child = devices.index(dev)
+        assert info["group_size"] == 4 and info["chip_rank"] == info["group_index"] == child
+        assert dev not in tasks
+        tasks[dev] = _paged_graph(binding, layer, folder, child, combine)
+    assert len(calls) == 1 and set(tasks) == set(devices)
+    if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
+        return
+    rows, _, issues = read_records(path, folders=folders, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID"))
+    kernels, rounds = associate(rows, issues)
+    assert not issues and kernels and rounds
+    actual = Counter()
+    for begin, end in kernels.values():
+        d = begin["device_id"]
+        k, cores = tasks[d][str(begin["task_id"])]
+        assert cores[begin["block_idx"]] == begin["core_id"]
+        assert endpoint(begin) == endpoint(end)
+        actual[d, k, begin["core_id"], begin["pe_id"]] += 1
+    assert actual == Counter(
+        (d, k, c, pe) for d in tasks for k, cores in tasks[d].values() for c in cores for pe in range(4)
+    )
+    for barrier in rounds:
+        assert barrier["complete"]
+        participants = barrier["arrivals"].values()
+        roles = {tasks[a["device_id"]][str(a["task_id"])][0] for a in participants}
+        assert len(roles) == 1
 
-    def stage(name, members):
-        return _stage(Path(f"{binding.capture_prefix}-{name}"), members, terminal=name in ("output_ffn", "combine"))
 
+def check_layer(binding, layer, *, combine=False, replay=None):
     if layer in (2, 14):
+        if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1" or not binding.capture_prefix:
+            return
         spans = [_layer(binding, Path(binding.capture_prefix + "-layer"))]
         if replay is not None:
             spans.append(_layer(binding, replay))
-        if combine:
-            spans.append(stage("combine", dense))
         _ordered(spans)
-        return
-    if layer in (20, 24):
-        projection = check_projection(
-            Path(binding.capture_prefix + "-index_project"),
-            devices,
-            resident=True,
-            with_k=layer == 20,
-            binding=binding.stages["index_project"],
-        )
-        delivery = stage("scan_inputs", full)
-    fetch_attention = (("fetch", attention), ("attention", attention))
-    if layer == 20:
-        _ordered(
-            [
-                stage("compressor", dense),
-                projection,
-                delivery,
-                stage("retrieve", full),
-                stage("gen_cand_pool", full),
-                _sequence(Path(binding.capture_prefix + "-indexed_attention"), devices, fetch_attention),
-            ]
-        )
-    if layer == 24:
-        scan = _sequence(Path(binding.capture_prefix + "-reindex"), devices, (("scan", full), *fetch_attention))
-        _ordered([projection, delivery, scan])
-    if layer == 25:
-        _sequence(Path(binding.capture_prefix + "-c1_reuse_fa"), devices, fetch_attention)
+    else:
+        _paged_layer(binding, layer, combine)
     if combine:
-        _ordered([stage("output_ffn", full), stage("combine", dense)])
         for name in ("x", "pre_mix"):
             assert [(ep.child, ep.core) for ep in binding.outputs[name]] == [(r % 4, r // 4) for r in range(80)]

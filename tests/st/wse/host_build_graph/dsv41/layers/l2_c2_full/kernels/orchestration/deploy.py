@@ -241,7 +241,7 @@ class Producer:
                 raise ValueError("cache image changed since the producer completed")
             image.verify(worker, self.binding.device_ids, obj[name], words=None if table is None else obj[table])
         self.cache.validate()
-        self.index.validate()
+        self.index.validate(frame_owner=self.ownership.frame_owner)
         _check_key(self.binding, self.layout.start, self.mode)
         front = self.binding.stages["front"]
         if front_identity(front) != self.delivery:

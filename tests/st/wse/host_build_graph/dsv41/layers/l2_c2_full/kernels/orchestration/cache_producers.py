@@ -21,6 +21,7 @@ from .....common import c1_cache, indexer_qw
 from .....common import fixed_global_regions as storage
 from .....common.exchange.native import upload
 from .....common.index_cache_binding import index_target_spans
+from .....operators.c1_compressor.kernels.orchestration import deploy as direct
 from .....operators.c2_compressor.kernels.orchestration import deploy as compression
 from .....operators.hc_qa.kernels.orchestration.layout import FIELDS
 from .....operators.k.kernels.orchestration import deploy as key
@@ -62,6 +63,22 @@ def _cache_signature(cache, names):
     )
 
 
+def _state_signature(state):
+    if state is None:
+        return None
+    return (
+        tuple(state["endpoints"].items()),
+        tuple(state["addresses"].items()),
+        tuple(state["owners"]),
+        tuple(state["device_ids"]),
+        state["worker"],
+        state["shape"],
+        state["dtype"],
+        state["nbytes"],
+        state["memory"],
+    )
+
+
 @dataclass
 class CacheProducers:
     batch: object
@@ -70,7 +87,7 @@ class CacheProducers:
     key: object
     main_cache: dict
     index_cache: dict
-    state: dict
+    state: dict | None
     arguments: dict
     initial: ExitStack
     copies: tuple
@@ -107,36 +124,28 @@ class CacheProducers:
             tuple((k, tuple(storage.arguments(t) for t in v)) for k, v in self.arguments.items()),
             _cache_signature(self.main_cache, ("pages",)),
             _cache_signature(self.index_cache, (*c1_cache.INDEX_LAYOUTS, "split_pages", "combined_pages")),
-            tuple(self.state["endpoints"].items()),
-            tuple(self.state["addresses"].items()),
-            tuple(self.state["owners"]),
-            tuple(self.state["device_ids"]),
-            self.state["worker"],
-            self.state["shape"],
-            self.state["dtype"],
-            self.state["nbytes"],
-            self.state["memory"],
+            _state_signature(self.state),
             self.basis,
         )
 
     def validate(self):
         if self.phase not in ("planned", "ready", "complete") or self.originals != self._signature():
-            raise ValueError("invalid C2 producer or argument generation")
+            raise ValueError("invalid cache producer or argument generation")
         self.compressor.validate()
-        self.key.validate()
+        self.key.validate(frame_owner=self.sources.frame_owner)
         worker = self.batch.worker
         main = self.main_cache["pool"]["generation"]
         index = c1_cache.index_generation(worker, self.index_cache, batch=self.batch)
         if self.phase == "planned" and self.planned != (self.pool, self.copies, main, index):
-            raise ValueError("C2 planned cache or its initialization changed")
-        if self.state["completion"] is not (self.run if self.phase == "complete" else None):
+            raise ValueError("planned cache or its initialization changed")
+        if self.state is not None and self.state["completion"] is not (self.run if self.phase == "complete" else None):
             raise ValueError("C2 state must belong to this finished invocation")
         if self.images:
             if (main, index) != self.images:
-                raise ValueError("C2 cache lost its initialized generation")
+                raise ValueError("cache lost its initialized generation")
             for image, revision in zip(self.images, self.revisions, strict=True):
                 image.require(worker, revision)
-        if tuple(self.key.targets) != index_target_spans(worker, self.index_cache, self.key.start, 4):
+        if tuple(self.key.targets) != index_target_spans(worker, self.index_cache, self.key.start, self.key.rows):
             raise ValueError("K lost the completed replica order")
 
     def rollback(self):
@@ -149,22 +158,24 @@ def prepare(batch, inputs, *, device_ids, front, projection, sources, cache_offs
     """Join the layer's only SRAM transaction without exposing an incomplete cache as a resident input."""
     devices = tuple(device_ids)
     options = inputs["options"]
-    if options["index_ratio"] != 2 or projection["start"] != options["index_start"] or tuple(groups) != (3, 0):
-        raise ValueError("L2 cache producers require C2 pooling, the original start and the shared Groups")
+    ratio = options["index_ratio"]
+    if ratio not in (1, 2) or projection["start"] != options["index_start"] or tuple(groups) != (3, 0):
+        raise ValueError("cache producers require C1 or C2 pooling, the original start and the shared Groups")
     sparse = inputs["attention"]
     sp, cp, wk, gamma, angles, history, scales = inputs["index"]["history"]
     if len(history):
         indexer_qw.require_index_cache_basis(options.get("index_history_basis"), options)
-    start = options["index_start"] // 2
+    rows = 8 // ratio
+    start = options["index_start"] // ratio
     main = c1_cache.plan_main_cache(
         batch.worker,
         sparse["pool"],
         sparse["table"],
-        owners=range(4),
+        owners=range(rows),
         offset=pool_offset,
         page_offset=cache_offsets["main_pages"],
         device_ids=devices,
-        owner_placement={i: (0, i) for i in range(4)},
+        owner_placement={i: (0, i) for i in range(rows)},
         batch=batch,
     )
     index = c1_cache.plan_index_cache(
@@ -183,33 +194,31 @@ def prepare(batch, inputs, *, device_ids, front, projection, sources, cache_offs
     kin = key.index_key_arguments(
         projection_k,
         indexer_qw.index_transform_operand(options),
-        rows=4,
+        rows=rows,
         quant_mode=indexer_qw.index_quant_mode(options),
     )
     k = key.prepare(
         batch,
-        dict(kin, index_cache=index.result, start=start, kernel_id=132, group_id=groups[1], prefix_rows=4),
+        dict(kin, index_cache=index.result, start=start, kernel_id=132, group_id=groups[1], prefix_rows=rows),
         device_ids=devices,
         placement=(tuple(range(8)), (), (), ()),
     )
-    c2 = compression.prepare(
-        batch,
-        dict(
-            projection,
-            norm=_norm(batch, front, devices),
-            main_cache=main.result,
-            main_rotation=np.asarray(projection_k[2]).reshape(-1, 32, 2)[:4],
-        ),
-        device_ids=devices,
-        placement=front["hc"]["cores"],
-        targets=k.prefix,
-        group_id=groups[0],
+    params = dict(projection, norm=_norm(batch, front, devices), main_cache=main.result)
+    angle = np.asarray(projection_k[2]).reshape(-1, 32, 2)
+    if ratio == 1:
+        module = direct
+        params.update(rotation=angle)
+    else:
+        module = compression
+        params.update(main_rotation=angle[:4])
+    compressed = module.prepare(
+        batch, params, device_ids=devices, placement=front["hc"]["cores"], targets=k.prefix, group_id=groups[0]
     )
     for i, v in enumerate(k.prefix):
-        e = c2.fields[i, "latent"]
+        e = compressed.fields[i, "latent"]
         if e.address.identity != v.address.identity or e.address.base != v.base or e.nbytes != v.nbytes:
-            raise ValueError("C2 latent differs from K input prefix")
-    tasks = dict(c2_compress=c2.arguments, k_project=(k.arguments, TaskArgs(), TaskArgs(), TaskArgs()))
+            raise ValueError("compressor latent differs from K input prefix")
+    tasks = {f"c{ratio}_compress": compressed.arguments, "k_project": (k.arguments, TaskArgs(), TaskArgs(), TaskArgs())}
     payload = np.ascontiguousarray(sparse["pool"]).tobytes()
     planned = ExitStack()
     try:
@@ -223,11 +232,11 @@ def prepare(batch, inputs, *, device_ids, front, projection, sources, cache_offs
         result = CacheProducers(
             batch,
             sources,
-            c2,
+            compressed,
             k,
             main.result,
             index.result,
-            c2.output("state", None),
+            compressed.output("state", None) if ratio == 2 else None,
             tasks,
             planned,
             (mp, ip),
@@ -304,7 +313,8 @@ def begin_updates(prepared):
         p.permits = pending
         p.phase = "updating"
         p.compressor.metadata.pop("completion", None)
-        p.state = p.compressor.output("state", None)
+        if p.state is not None:
+            p.state = p.compressor.output("state", None)
     except BaseException as error:
         for image, revision, _, _ in p.active:
             try:
@@ -365,10 +375,14 @@ def finish_updates(prepared, run, error=None, *, confirmed=True):
         p.sources.index.require_published(worker)
         p.revisions = tuple(image.revision for image in p.images)
         p.phase = "complete"
-        p.state = p.compressor.output("state", run)
+        if p.state is not None:
+            p.state = p.compressor.output("state", run)
         p.validate()
     except BaseException:
         p.phase = "aborted"
         raise
     p.compressor.metadata["completion"] = run
-    return dict(main_cache=p.main_cache, index_cache=p.index_cache, c2_state=p.state)
+    outputs = dict(main_cache=p.main_cache, index_cache=p.index_cache)
+    if p.state is not None:
+        outputs["c2_state"] = p.state
+    return outputs

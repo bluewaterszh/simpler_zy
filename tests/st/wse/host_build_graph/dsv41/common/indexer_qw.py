@@ -195,11 +195,11 @@ class Prepared:
     def __post_init__(self):
         self.signature = self._signature()
 
-    def validate(self):
+    def validate(self, *, frame_owner=None):
         if self.signature != self._signature():
             raise ValueError("Indexer Q/W operands, allocation or active Scan roles changed")
         self.image.require(self.batch.worker, 0)
-        self.delivery.validate()
+        self.delivery.validate(frame_owner=frame_owner)
 
 
 def prepare_rows(batch, inputs, *, device_ids, active, qr, norm, front, scan_plan, group_ids, initial=()):
