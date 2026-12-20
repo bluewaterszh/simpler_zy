@@ -14,10 +14,14 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from simpler.callable_identity import CallableHandle
+from simpler.device_memory import FixedDeviceMemory
 from simpler.task_interface import TaskArgs
 from simpler.worker import RunHandle, RunReclamationUnconfirmed
+from simpler.wse import SramBinding
 
 from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
+from tests.st.wse.host_build_graph.dsv41.common.indexer_runtime import Registration
 from tests.st.wse.host_build_graph.dsv41.common.peer_binding import Uploads
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program as c2
@@ -48,7 +52,8 @@ class Boundary:
         run.error = None
         run.interrupted = False
 
-        def wait():
+        def wait(timeout=None):
+            assert timeout is None
             if run.interrupted:
                 run.interrupted = False
                 raise TimeoutError("interrupted wait")
@@ -183,10 +188,14 @@ def test_no_lazy_publication_after_a_write_before_first_observation():
 
 
 def _reader(worker, generation):
-    pending = Uploads(worker, (), DEVICES)
-    pending.protect(generation)
-    pending.initialize()
-    return k.Binding(
+    worker.level = 3
+    worker._config = dict(platform="wsesim", runtime="host_build_graph", device_ids=DEVICES)
+    worker.device_memory = Mock(return_value=Mock(spec=FixedDeviceMemory))
+    with SramBinding(worker) as batch:
+        generation.require(worker, 1)
+        generation.retain(worker, batch)
+        generation.retire_with(batch)
+    plan = k.Binding(
         worker=worker,
         arguments=TaskArgs(),
         fields={},
@@ -196,16 +205,17 @@ def _reader(worker, generation):
         cores=tuple(range(8)),
         owner=0,
         device_ids=DEVICES,
-        next_global_offset=0,
+        batch=batch,
         delivery=None,
         writeback=None,
         input_dependencies=(),
-        deferred_input=False,
+        producer=None,
         rows=4,
         quant_mode=2,
         observe_input=False,
         traffic={},
-        uploads=pending,
+        image=None,
+        generation=None,
         writes=(),
         cache=None,
         start=0,
@@ -213,6 +223,9 @@ def _reader(worker, generation):
         prefix=(),
         latent_image=generation,
     )
+    plan.root = SimpleNamespace(batch=batch, tasks=(plan.arguments,), children=(0,), validate=Mock())
+    handle = CallableHandle("sha256:" + "0" * 64, "CHIP_CALLABLE", "LOCAL_CHIP")
+    return plan, Registration(plan, object(), handle)
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -227,8 +240,8 @@ def test_in_flight_writer_and_consumer_protect_only_live_prefixes(fail):
     run.wait()
     source = producer.resident_outputs(run)["latent_k64"]
     generation = validate_latent_k64(worker, source, 120, DEVICES)
-    plan = _reader(worker, generation)
-    consumer = plan.submit(lambda *_: None)
+    plan, entry = _reader(worker, generation)
+    consumer = plan.launch(entry)
     assert generation.readers == 1
     with pytest.raises(ValueError, match="reader"):
         producer.launch(object())
@@ -239,9 +252,12 @@ def test_in_flight_writer_and_consumer_protect_only_live_prefixes(fail):
     if fail:
         consumer.error = RuntimeError("consumer failure")
         with pytest.raises(RuntimeError, match="consumer failure"):
-            consumer.wait()
+            plan.finish(consumer)
     else:
-        consumer.wait()
+        plan.finish(consumer)
+    # Replay owns this read until the completed SRAM binding retires.
+    assert generation.readers == 1
+    plan.batch.close()
     assert generation.readers == 0
     delayed = Uploads(worker, (), DEVICES)
     delayed.protect(generation)
@@ -250,7 +266,7 @@ def test_in_flight_writer_and_consumer_protect_only_live_prefixes(fail):
         delayed.initialize()
     validate_latent_k64(worker, current, 120, DEVICES)
     with pytest.raises(ValueError, match="generation"):
-        plan.submit(lambda *_: pytest.fail("prepared K reached submission"))
+        plan.launch(entry)
     assert worker.submits == 3
 
 

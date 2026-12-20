@@ -46,7 +46,7 @@ inline void submit_pipeline(const ChipTaskArgs &args) {
     const auto group = args.scalar<unsigned>(4), kernel = args.scalar<unsigned>(5), cache = args.scalar<unsigned>(6);
     if (!rows || rows > 8 || owner >= 8 || mode > 2 || group >= 8 || cache > 1 ||
         args.scalar<uint64_t>(7) > 131072 - rows || args.tensor_count() != int(16 + 24 * cache) ||
-        (cache && (rows != 4 || kernel != Kernel)))
+        (cache && ((rows != 4 && rows != 8) || kernel != Kernel)))
         throw std::invalid_argument("invalid K pipeline placement or writeback");
     const auto device = rt_wse_device_id();
     const CoreList cores(args, 8);

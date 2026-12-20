@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "k_path.hpp"
+#include "write_records.h"
 #include "../../../../common/linx_core_context.h"
 #include "../../../../common/allreduce/inplace.h"
 #include "../../../../common/exchange/indexed_rows.h"
@@ -61,20 +62,10 @@ void write_records(
     auto *scales = reinterpret_cast<uint8_t *>(args[10]);
     auto *combined = reinterpret_cast<uint8_t *>(args[11]);
     if (!codes || !scales || !combined) __builtin_trap();
-    for (unsigned row = 0; row < rows; ++row) {
-        const auto pos = layout.first_row + row;
-        const auto slot = 128ull * layout.split[pos / 128] + pos % 128;
-        const auto other = 128ull * layout.combined[pos / 128] + pos % 128;
-        const auto group = 544 * (other / 8), within = other % 8;
-        // The two destinations are disjoint slices of this receiver's own cache.
-        auto publish = [&](const uint8_t *src, uint8_t *split, uint8_t *packed, unsigned bytes) {
-            const peer::Endpoint target{reinterpret_cast<uint64_t>(packed), 0, bytes, unsigned(args[6]),
-                                        unsigned(get_core_id(args)),        1, 0};
-            exchange::multicast_indexed_row(src, 1, 0, bytes, split, target, 0, 1, pe);
-        };
-        publish(records + row * 68, codes + 64 * slot, combined + group + 64 * within, 64);
-        publish(records + row * 68 + 64, scales + 4 * slot, combined + group + 512 + 4 * within, 4);
-    }
+    dsv41::k::write_records(
+        records, codes, scales, combined, layout.first_row, layout.split, layout.combined, rows, unsigned(args[6]),
+        unsigned(get_core_id(args)), pe
+    );
 }
 }  // namespace
 

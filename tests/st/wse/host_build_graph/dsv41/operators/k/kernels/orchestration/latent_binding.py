@@ -9,8 +9,9 @@
 
 """Validated original BF16 latent rows expressed as actual native Endpoints."""
 
-from simpler.task_interface import TaskHandle
+from simpler.task_interface import DataType, TaskHandle
 from simpler.worker import RunHandle
+from simpler.wse import SramOperand
 
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor.kernels.orchestration.deploy import Publication
@@ -19,6 +20,21 @@ from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor.kernels.orchest
 def validate_latent_source(source, rows):
     if source.get("dtype") != "bf16" or source.get("cols") != 512 or source.get("rows") != rows:
         raise ValueError("K latent source must be normalized BF16 [rows,512]")
+    operand = source.get("operand")
+    if operand is not None:
+        if (
+            not isinstance(operand, SramOperand)
+            or operand.address is None
+            or not operand.contiguous
+            or tuple(operand.tensor.shapes) != (rows, 512)
+            or DataType(operand.tensor.dtype) != DataType.BFLOAT16
+            or source.get("endpoint")
+            != Endpoint(operand.address, operand.nbytes, operand.child, operand.core, operand.device)
+            or "ready_after_task" in source
+            or "row_records" in source
+            or source.get("row_stride", 1024) != 1024
+        ):
+            raise ValueError("K requires the actual initialized BF16 latent operand")
     records = source.get("row_records")
     if records is None:
         endpoint = source.get("endpoint")
@@ -46,7 +62,9 @@ def validate_latent_source(source, rows):
             or not isinstance(endpoint, Endpoint)
             or endpoint.nbytes != 1024
             or endpoint.address.base % 2
-            or not (isinstance(ready, (TaskHandle, RunHandle)) or type(ready) is int and ready >= 0)
+            or not (
+                operand is not None or isinstance(ready, (TaskHandle, RunHandle)) or type(ready) is int and ready >= 0
+            )
         ):
             raise ValueError("invalid K latent owner/Endpoint/readiness")
         result.append(dict(owner=owner, endpoint=endpoint, ready_after_task=ready))

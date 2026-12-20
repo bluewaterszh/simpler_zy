@@ -19,10 +19,11 @@ from simpler.worker import Worker
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_groups, read
+from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
 from tests.st.wse.host_build_graph.dsv41.cases.k import pipeline_case
-from tests.st.wse.host_build_graph.dsv41.common import c1_cache, tensor_transfer
+from tests.st.wse.host_build_graph.dsv41.common import c1_cache
 from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
-from tests.st.wse.host_build_graph.dsv41.common.exchange.native import RegionPlan, upload
+from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Edge, Endpoint
 from tests.st.wse.host_build_graph.dsv41.operators.k import program
 
@@ -69,10 +70,7 @@ def _binding_mode(worker, inputs, mode, memories, *, device_ids=(0, 1, 2, 3)):
         source = Endpoint(memories[1].get_base_addr(coreid=20) + 0x900000, len(payload), 1, 20, device_ids[1])
         destination = Endpoint(memories[2].get_base_addr(coreid=20) + 0x900000, len(payload), 2, 20, device_ids[2])
         upload(worker, source.address, payload)
-        upload(worker, destination.address, bytes(len(payload)))
-        producer = tensor_transfer.prepare(
-            worker, [Edge(source, destination)], memories, global_offset=0x68000000, device_ids=device_ids
-        )
+        producer = (Edge(source, destination),)
         prepared["latent_source"] = dict(
             dtype="bf16", rows=8, cols=512, owner=80, endpoint=destination, ready_after_task=0
         )
@@ -147,7 +145,7 @@ def _check_k_preflight(worker, inputs, devices, binding):
                 program.prepare(worker, inputs, device_ids=devices)
 
 
-def _check_changed_wk(worker, binding, inputs):
+def _check_changed_wk(worker, binding, inputs, registration):
     # After the completed operator's final read, replace the real field in place.
     address = binding.fields[0, "wk"].address
     wk = bytearray(np.ascontiguousarray(inputs["wk"][:, :64]).tobytes())
@@ -158,7 +156,7 @@ def _check_changed_wk(worker, binding, inputs):
     with pytest.MonkeyPatch.context() as guard:
         guard.setattr(worker, "submit", lambda *args, **kwargs: pytest.fail("stale WK reached submit"))
         with pytest.raises(ValueError, match="generation"):
-            binding.submit(lambda *_: None)
+            binding.launch(registration)
 
 
 def _check_cache(worker, cache, inputs):
@@ -225,58 +223,29 @@ def run_case(
             if source_mode is not None:
                 inputs, producer, cache = _binding_mode(worker, inputs, source_mode, memories, device_ids=device_ids)
             probe = case == "pipeline" and not evidence and placement is None and source_mode is None
-            binding = program.prepare(worker, inputs, device_ids=device_ids, placement=placement)
-            if probe:
-                _check_k_preflight(worker, inputs, device_ids, binding)
+            binding = program.prepare(
+                worker, inputs, device_ids=device_ids, placement=placement, producer=producer or ()
+            )
             if placement is not None:
                 assert tuple(loc[1] for loc in binding.placement.values()) == placement[0]
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
-            config.output_prefix = str(work / "capture")
-            handles = compiled.register(worker, [len(binding.members)], kernel_id=inputs.get("kernel_id", 4))
-            delivery_handles, writeback_handles = binding.register_transport(
-                worker, build_dir=work / "transport-build", pto_isa_root=pto_isa_root
-            )
-            producer_handles = {}
-            if producer is not None:
-                producer_handles = tensor_transfer.build(
-                    build_dir=work / "producer-build", pto_isa_root=pto_isa_root
-                ).register(worker, producer.counts)
-
-            def launch(orch, _args, _config):
-                ready = producer.launch(orch, producer_handles, config) if producer is not None else ()
-                return binding.launch(
-                    orch,
-                    handles,
-                    config,
-                    dependencies=ready,
-                    delivery_handles=delivery_handles,
-                    writeback_handles=writeback_handles,
-                )
-
-            if producer is not None:
-                producer.validate()
-            binding.submit(launch).wait(timeout=600)
+            config.enable_dep_gen = True
+            config.output_prefix = str(work / f"capture-{len(evidence)}")
+            registration = compiled.register(binding)
+            run = binding.launch(registration, config)
+            binding.finish(run, timeout=600)
+            check_projection(config.output_prefix, device_ids, binding=binding, entry=registration.handle)
             if cache is not None:
                 _check_cache(worker, cache, inputs)
+                assert binding.generation.revision == 1
             publications = set()
             consumptions = set()
-            for plan in (producer, binding.delivery):
-                if plan is None:
-                    continue
-                publications.update(binding.device_ids[child] for group in plan.publications for child in group)
-                consumptions.update(
-                    binding.device_ids[child]
-                    for group in (plan.gathers if isinstance(plan, RegionPlan) else plan.consumptions)
-                    for child in group
-                )
-            if binding.writeback is not None:
-                publications.update(
-                    binding.device_ids[child] for group in binding.writeback.publications for child in group
-                )
-                consumptions.update(
-                    binding.device_ids[child] for group in binding.writeback.consumptions for child in group
-                )
+            for plan in (binding.producer, binding.delivery, binding.writeback):
+                if plan is not None:
+                    for src, dst, *_ in plan.transfers:
+                        publications.add(src.device_id)
+                        consumptions.add(dst.device_id)
             evidence.append(
                 dict(
                     case=case,
@@ -290,7 +259,7 @@ def run_case(
                     logical_owner=binding.owner,
                     publication_devices=sorted(publications),
                     consumption_devices=sorted(consumptions),
-                    expected_devices=sorted({binding.device_ids[0]} | publications | consumptions),
+                    expected_devices=sorted(binding.device_ids[i] for i in binding.root.children),
                 )
             )
             if binding.pipeline:
@@ -307,7 +276,11 @@ def run_case(
                     endpoint = binding.fields[owner, name] if name == "partial" else binding.outputs[name]
                     result["k_pipeline_" + name] = read(worker, endpoint, dtype, shape)[:rows][None]
                 if probe:
-                    _check_changed_wk(worker, binding, inputs)
+                    _check_changed_wk(worker, binding, inputs, registration)
+                registration.retire(run)
+                if probe:
+                    _check_k_preflight(worker, inputs, device_ids, binding)
+                binding.batch.close()
                 return result
             result = {}
             for name, shape, dtype in (
@@ -323,6 +296,8 @@ def run_case(
                 ("scales", (3, 4), "u1"),
             ):
                 result[name] = read(worker, binding.fields[0, name], dtype, shape)[None]
+            registration.retire(run)
+            binding.batch.close()
             return result
 
         checks = []

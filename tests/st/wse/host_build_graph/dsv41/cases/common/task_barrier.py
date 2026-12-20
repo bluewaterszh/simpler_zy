@@ -107,36 +107,10 @@ def _sequence(path, devices, phases):
     return path.name, _bounds([pair for group in groups.values() for pair in group])
 
 
-def check_projection(
-    path, devices, *, resident=False, with_k=False, li=False, scan=False, retrieve=False, binding=None
-):
-    if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
-        return None
-    full = _members(devices, range(20 if li else 30))
-    dense = _members(devices, range(20))
-    phases = []
-    if li and resident:
-        phases.extend((("QA", dense), ("bound input fixture", dense)))
-    q_members = full
-    w_members = dense
-    if binding is not None:
-        q_members = {(devices[c], k, pe) for c, k, _ in binding.q_binding.placement for pe in range(4)}
-        w_members = {(devices[c], k, pe) for c, k in binding.weight_binding.placement for pe in range(4)}
-        assert len(q_members) == len(full) and len(w_members) == 320
-    phases.extend((name, q_members) for name in ("QR delivery", "Q projection", "RoPE gather", "Q encoding"))
-    if resident and binding is not None and binding.weight_binding.transfers is not None:
-        phases.append(("normalized-X delivery", full))
-    phases.append(("weights projection, reduction and postprocess", w_members))
-    if with_k:
-        assert binding is not None
-        if binding.k_binding.delivery is not None:
-            phases.append(("latent delivery", full))
-        phases.append(("K pipeline", _members(devices[:1], binding.k_binding.cores)))
-    if scan:
-        phases.append(("scan weights", full))
-    if retrieve:
-        phases.append(("scan", full))
-    return _sequence(path, devices, phases)
+def check_projection(path, devices, *, binding, entry):
+    from .indexer_checks import inspect_projection  # noqa: PLC0415
+
+    return inspect_projection(path, devices, binding, entry)
 
 
 def _key(path, devices, compressed):

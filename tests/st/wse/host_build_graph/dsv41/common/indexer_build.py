@@ -9,38 +9,11 @@
 
 """Native device sources for compositions of the independent Q and Weights operators."""
 
-from dataclasses import dataclass
 from pathlib import Path
 
-from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange_program
-from tests.st.wse.host_build_graph.dsv41.operators.k import program as k_program
-from tests.st.wse.host_build_graph.dsv41.operators.q import program as q_program
-from tests.st.wse.host_build_graph.dsv41.operators.weights import program as weights_program
-
-
-@dataclass
-class Program:
-    q: object
-    weights: object
-    k: object
-    exchange: object
-
-
-def add_qw(platform="wsesim", *, with_k=False, build_dir, pto_isa_root=None, k_postprocess="single_pe_sram"):
-    build_dir = Path(build_dir)
-    return Program(
-        q_program.build(platform, build_dir=build_dir / "q", pto_isa_root=pto_isa_root),
-        weights_program.build(platform, build_dir=build_dir / "weights", pto_isa_root=pto_isa_root),
-        k_program.build(
-            platform,
-            build_dir=build_dir / "k",
-            pto_isa_root=pto_isa_root,
-            k_postprocess=k_postprocess,
-        )
-        if with_k
-        else None,
-        exchange_program.build(platform, build_dir=build_dir / "exchange", pto_isa_root=pto_isa_root),
-    )
+from ..operators.q import program as q_program
+from ..operators.weights import program as weights_program
+from . import indexer_runtime
 
 
 def qw_children(platform="wsesim", *, build_dir, pto_isa_root=None):
@@ -54,3 +27,11 @@ def qw_children(platform="wsesim", *, build_dir, pto_isa_root=None):
             weights_program.build_core(platform, build_dir=root / "weights", pto_isa_root=pto_isa_root),
         ),
     ]
+
+
+def build(platform="wsesim", *, build_dir, pto_isa_root=None):
+    from .indexer_qw import QW_IDS  # noqa: PLC0415
+
+    children = dict(qw_children(platform, build_dir=build_dir, pto_isa_root=pto_isa_root))
+    cores = {name: children[kernel] for name, kernel in QW_IDS.items()}
+    return indexer_runtime.Program(platform, Path(build_dir), Path(__file__).with_name("indexer_qw.cpp"), cores)

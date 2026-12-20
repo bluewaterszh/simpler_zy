@@ -9,37 +9,18 @@
 
 """Build the same rank-ordered weight projection for a root or a caller."""
 
-from dataclasses import dataclass
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig, ChipCallable, CoreCallable, TaskHandle
+from simpler.task_interface import CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common import fixed_global_regions as storage
-from ...common import host_binding
-from ...common.exchange import native as exchange
-from .kernels.orchestration import deploy, layout
+from ...common import host_binding, indexer_exchange, indexer_runtime
+from .kernels.orchestration import deploy
+from .kernels.orchestration.upstream_input import validate_source
 
-__all__ = ["Program", "build", "prepare"]
-
-
-@dataclass
-class Program:
-    core: object
-    orchestration: bytes
-
-    def register(self, worker, *, kernel_id=0):
-        return worker.register(
-            ChipCallable.build(
-                signature=[D.INOUT, D.IN] * layout.BLOCKS + [D.SCALAR] * layout.SCALARS,
-                func_name="aicpu_orchestration_entry",
-                config_name="aicpu_orchestration_config",
-                binary=self.orchestration,
-                children=[(kernel_id, self.core)],
-            )
-        )
+__all__ = ["build", "prepare"]
 
 
 def build_core(platform="wsesim", *, build_dir, pto_isa_root=None):
@@ -59,88 +40,50 @@ def build_core(platform="wsesim", *, build_dir, pto_isa_root=None):
     )
 
 
-def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
-    core = build_core(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
-    source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
-    orch = KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
-    return Program(core, orch)
+def build(platform="wsesim", *, build_dir, pto_isa_root=None):
+    root = Path(build_dir)
+    options = dict(platform=platform, pto_isa_root=pto_isa_root)
+    return indexer_runtime.Program(
+        platform,
+        root,
+        Path(__file__).parent / "kernels/orchestration/orchestration.cpp",
+        dict(
+            weights=build_core(build_dir=root / "weights", **options),
+            exchange=indexer_exchange.build_core(build_dir=root / "exchange", **options),
+        ),
+    )
 
 
 class Deployment(deploy.Prepared):
-    def register_transport(self):
-        if self.transfers is None:
-            return None
-        return self.transfer_program.register(self.worker, self.transfers.counts, kernel_id=self.transfers.kernel_id)
-
-    def launch_into(
-        self, orch, entry, config=None, *, dependencies=(), producer_dependencies=(), transfer_handles=None
-    ):
-        self.validate()
-        deps = (*dependencies, *producer_dependencies, *self.input_dependencies)
-        if any(not isinstance(t, TaskHandle) for t in deps):
-            raise TypeError("weights dependencies must be actual native TaskHandles")
-        if self.deferred_input and not producer_dependencies:
-            raise ValueError("weights producer stage requires explicit producer TaskHandles")
-        if self.transfers is not None and not self.transfers.counts.issubset(transfer_handles or {}):
-            raise ValueError("weights resident input requires pre-registered common transport handles")
-        config = config or CallConfig()
-        storage.begin_writes(self.worker, self.writes)
-        if self.transfers is not None:
-            deps = self.transfers.launch(orch, transfer_handles, config, dependencies=deps)
-        args = [host_binding.invocation_args(a, deps) for a in self.arguments]
-        return (orch.submit_next_level_group(entry, args, config, workers=list(range(4))),)
-
     def launch(self, entry, *, config=None):
-        self.validate()
-        handles = self.register_transport()
+        return entry.launch(self, config)
 
-        def release(_error):
-            if handles:
-                host_binding.retire_registrations(self.worker, reversed(tuple(handles.values())), cause=_error)
 
-        return storage.submit(
-            self.worker,
-            lambda orch, _args, _config: self.launch_into(orch, entry, config, transfer_handles=handles),
-            readers=self.images,
-            callback=release,
+def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, arena_offset=16 * 1024 * 1024, upstream=None):
+    source = validate_source(worker, inputs["input_source"]) if "input_source" in inputs else None
+    if source is not None and "producer_stage" in source:
+        raise ValueError("a pending norm requires the producing graph and its real dependency")
+    with host_binding.preparation(worker, None, upstream) as batch:
+        binding = deploy.prepare(
+            worker,
+            inputs,
+            device_ids=device_ids,
+            placement=placement,
+            arena_offset=arena_offset,
+            batch=batch,
+            source=source,
+            binding_type=Deployment,
         )
-
-
-def plan(worker, inputs, *, device_ids, placement, global_offset, arena_offset, build_dir, pto_isa_root):
-    prepared = deploy.prepare(
-        worker,
-        inputs,
-        device_ids=device_ids,
-        placement=placement,
-        global_offset=global_offset,
-        arena_offset=arena_offset,
-        binding_type=Deployment,
-    )
-    if prepared.transfers is not None:
-        prepared.transfer_program = exchange.build(build_dir=build_dir, pto_isa_root=pto_isa_root)
-    return prepared
-
-
-def prepare(
-    worker,
-    inputs,
-    *,
-    device_ids=(0, 1, 2, 3),
-    placement=None,
-    global_offset=8 * 1024 * 1024,
-    arena_offset=16 * 1024 * 1024,
-    build_dir=None,
-    pto_isa_root=None,
-):
-    prepared = plan(
-        worker,
-        inputs,
-        device_ids=device_ids,
-        placement=placement,
-        global_offset=global_offset,
-        arena_offset=arena_offset,
-        build_dir=build_dir,
-        pto_isa_root=pto_isa_root,
-    )
-    prepared.uploads.initialize()
-    return prepared
+        stages = dict(weights=binding.arguments, norm=indexer_runtime.arguments(binding.transfers))
+        kernels = dict(weights=inputs.get("kernel_id", 0))
+        if binding.transfers is not None:
+            kernels["exchange"] = binding.transfers.kernel
+        binding.root = indexer_runtime.Root(
+            batch,
+            binding.device_ids,
+            stages,
+            kernels,
+            dependencies=binding.input_dependencies,
+            operands=(indexer_exchange.operand(batch, e) for e in (*binding.allocations, *binding.inputs)),
+        )
+    return binding

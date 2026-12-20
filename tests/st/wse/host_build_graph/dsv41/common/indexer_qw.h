@@ -10,8 +10,8 @@
  */
 #pragma once
 
-#include "../../../../operators/q/kernels/orchestration/deploy.h"
-#include "../../../../operators/weights/kernels/orchestration/deploy.h"
+#include "../operators/q/kernels/orchestration/deploy.h"
+#include "../operators/weights/kernels/orchestration/deploy.h"
 
 namespace dsv41::index_qw {
 using orchestration::Composition;
@@ -35,5 +35,13 @@ inline Tasks deploy_post(
         args.scalar<unsigned>(2) != 130)
         throw std::invalid_argument("Indexer postprocessing requires both projections and full-die visibility");
     return q::deploy(graph, args, orchestration::joined(orchestration::joined(qb, weights_ready), visible));
+}
+inline Tasks deploy(Composition &graph, const ChipTaskArgs &w, const ChipTaskArgs &q, const ChipTaskArgs &post) {
+    if (w.scalar<unsigned>(2) != 131 || q.scalar<unsigned>(2) != 130 || post.scalar<unsigned>(2) != 130 ||
+        post.scalar_count() != dsv41::q::Scalars + 5 || post.scalar<unsigned>(1) != 2)
+        throw std::invalid_argument("Indexer requires its projection, reduction and synchronized Post arguments");
+    const auto reduced = weights::deploy(graph, w);
+    const auto projected = dsv41::q::deploy(graph, q);
+    return dsv41::q::deploy(graph, post, orchestration::joined(projected, reduced));
 }
 }  // namespace dsv41::index_qw

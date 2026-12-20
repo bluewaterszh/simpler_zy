@@ -25,6 +25,7 @@ from ...operators.k import program as index_key
 from ...operators.mla_prolog import program as mla_program
 from ...operators.retrieval import program as retrieval
 from ...operators.sparse_attn import program as attention
+from .. import index_project as index_qw
 from ..l0_swa.kernels.orchestration.deploy import index_projection, output_bindings
 from ..l0_swa.program import (
     _combine,
@@ -36,7 +37,7 @@ from ..l0_swa.program import (
     create_binding,
 )
 from ..retirement import deployment
-from .kernels.orchestration import cache_producers, index_qw
+from .kernels.orchestration import cache_producers
 from .kernels.orchestration import deploy as edge
 from .kernels.orchestration.backbone import prepare_front, prepare_tail
 from .kernels.orchestration.deploy import MIB

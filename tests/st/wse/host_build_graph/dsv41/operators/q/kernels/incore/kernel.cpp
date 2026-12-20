@@ -74,11 +74,20 @@ extern "C" void frontend_entry4threads(int64_t *args) {
                 else if (p.width == 128) project<128>(p, base, source, control);
                 else __builtin_trap();
             }
-        } else if (args[3] == 2) {
+        } else if ((args[3] & 0xff) == 2) {
             const auto *tasks = reinterpret_cast<const Post *>(control);
             const auto block = wse::init_block_group(args);
+            const unsigned lease = args[3] >> 8;
+            if (lease) {
+                pipe_sync();
+                wse::init_group(args, lease - 1).sync();
+            }
             for (unsigned i = 0; i < tasks[0].count; ++i)
                 post(tasks[i], base, source, control, block);
+            if (lease) {
+                pipe_sync();
+                wse::init_group(args, lease - 1).sync();
+            }
         } else __builtin_trap();
         pipe_sync();
     });

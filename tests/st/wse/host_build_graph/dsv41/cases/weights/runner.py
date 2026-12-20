@@ -23,6 +23,7 @@ from simpler_setup.runtime_builder import RuntimeBuilder
 from simpler_setup.tools.wse.barrier_records import associate, read_records
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint
+from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
 from tests.st.wse.host_build_graph.dsv41.operators.weights import program
 
 from . import application
@@ -87,7 +88,7 @@ def _check_arenas(deployment, rows, members, *, offset=16 * 1024 * 1024):
     assert slots == [20] * 4
 
 
-def _check_launches(config, entry, rows, devices):
+def _check_launches(config, entry, rows, devices, transfers=None):
     sync = os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1"
     if not sync and config.enable_chip_swimlane != 2:
         return
@@ -95,7 +96,7 @@ def _check_launches(config, entry, rows, devices):
     folders = {}
     for file in dispatch_files(path, "dispatch_identity.json"):
         identity = json.loads(file.read_bytes())
-        if identity["callable_digest"] == entry.digest.hex():
+        if identity["callable_digest"] == entry.handle.digest.hex():
             folders[file.parent] = identity["chip_rank"]
     assert len(folders) == 4 and set(folders.values()) == set(range(4))
     if sync:
@@ -104,31 +105,48 @@ def _check_launches(config, entry, rows, devices):
         )
         _, groups = associate(events, issues)
         assert not issues
-        expected = sorted(
-            (devices[c], core, pe, b) for c, row in enumerate(rows) for b, core in enumerate(row) for pe in range(4)
-        )
-        barriers = [g for g in groups if g["arrivals"][0]["kind"] == "group"]
-        assert len(barriers) == 3
-        for barrier in barriers:
+        phases = {3: (rows, 3)}
+        if transfers is not None:
+            phases[transfers.group] = transfers.rows, 2
+        seen = Counter()
+        for barrier in groups:
+            sample = barrier["arrivals"][0]
+            if sample["kind"] != "group":
+                continue
+            group = sample["group_id"]
+            seen[group] += 1
+            selected, _ = phases[group]
+            expected = sorted(
+                (devices[c], core, pe, b)
+                for c, row in enumerate(selected)
+                for b, core in enumerate(row)
+                for pe in range(4)
+            )
             assert barrier["complete"] and len(barrier["arrivals"]) == len(expected)
             for rank, wanted in enumerate(expected):
                 r = barrier["arrivals"][rank]
-                assert r["group_id"] == 3
+                assert r["group_id"] == group
                 assert (r["device_id"], r["core_id"], r["pe_id"], r["block_idx"]) == wanted
+        assert seen == {group: count for group, (_, count) in phases.items()}
     if config.enable_chip_swimlane == 2:
-        seen = Counter()
         for folder, child in folders.items():
             observed = json.loads((folder / "chip_swimlane_records.json").read_bytes())
+            expected = [rows[child]]
+            if transfers is not None:
+                expected.insert(0, transfers.rows[child])
+            seen = []
             for task in observed["tasks"]:
-                assert task["block_num"] == 20 and task["sync_start"]
+                assert task["sync_start"]
                 actual = sorted(
                     (r["block_idx"], r["core_id"], r["pe_id"])
                     for r in observed["pe_records"]
                     if r["task_id"] == task["task_id"] and r["kind"] == "KERNEL_BEGIN"
                 )
-                assert actual == [(i, core, pe) for i, core in enumerate(rows[child]) for pe in range(4)]
-                seen[child] += 1
-        assert seen == Counter(range(4))
+                sites = tuple(core for _, core, pe in actual if pe == 0)
+                assert task["block_num"] == len(sites)
+                assert actual == [(i, core, pe) for i, core in enumerate(sites) for pe in range(4)]
+                seen.append(sites)
+            assert Counter(seen) == Counter(expected)
 
 
 def _check_reduction(worker, deployment):
@@ -188,7 +206,6 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, placement=None, dev
     )
     try:
         compiled = program.build(platform, build_dir=work / "build", pto_isa_root=None)
-        entry = compiled.register(worker)
         worker.init()
 
         def run(inputs):
@@ -196,15 +213,16 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, placement=None, dev
                 worker,
                 inputs,
                 placement=placement,
-                build_dir=work / "transfer-build",
-                pto_isa_root=None,
                 device_ids=device_ids,
             )
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
+            config.enable_dep_gen = True
             config.output_prefix = str(work / "capture")
+            entry = compiled.register(deployment)
             completion = deployment.launch(entry, config=config)
-            completion.wait(timeout=600)
+            entry.wait(completion, timeout=600)
+            check_projection(config.output_prefix, device_ids, binding=deployment, entry=entry.handle)
             if placement is not None:
                 _check_arenas(deployment, placement, range(80))
                 check_endpoint(worker, deployment.weight, device_ids, 1, placement[1][9])
@@ -213,7 +231,10 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, placement=None, dev
             if case == "sum_fixture":
                 for ep, source in zip(deployment.inputs, inputs["fixtures"], strict=True):
                     assert _read(worker, ep.address, ep.nbytes) == source.tobytes()
-            return _outputs(deployment)
+            result = _outputs(deployment)
+            entry.retire(completion)
+            deployment.batch.close()
+            return result
 
         application.example(case, run, compare)
         return {"case": case, "status": "PASS"}

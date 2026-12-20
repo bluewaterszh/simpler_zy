@@ -14,7 +14,7 @@
 #include "bindings.h"
 #include "mla_bindings.h"
 #include "cache_producers.h"
-#include "index_qw.h"
+#include "../../../../common/indexer_qw.h"
 #include "scan_attention.h"
 
 namespace {

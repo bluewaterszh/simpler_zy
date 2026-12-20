@@ -21,6 +21,7 @@ from simpler.task_interface import CallConfig
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.mhc import fixture
 from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint
+from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
 from tests.st.wse.host_build_graph.dsv41.cases.hc_qa import golden as hc_golden
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import encode_bf16
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program as hc_program
@@ -63,7 +64,7 @@ def _source(worker, endpoints):
 def _placement(binding, deployment):
     records = []
     endpoints = binding.output_endpoints["norm"]
-    regions = {r.member: r for r in deployment.transfers.region_binding.regions}
+    regions = {(dst.child, dst.core): (src, dst) for src, dst in deployment.transfers.transfers}
     missing = set()
     for rank in range(80):
         endpoint = endpoints[rank]
@@ -82,7 +83,7 @@ def _placement(binding, deployment):
             assert target == endpoint
         else:
             missing.add(rank)
-            assert regions[rank].endpoint == endpoint
+            assert regions[child, core] == (endpoint, target)
         view = deployment.worker.device_memory(worker_id=child)
         source = view.get_base_addr(deviceid=endpoint.device_id, coreid=endpoint.core)
         assert source.identity == endpoint.address.identity
@@ -113,7 +114,7 @@ def _placement(binding, deployment):
                 route="local_sram" if child == endpoint.child else "peer_device_sram",
             )
         )
-    assert set(regions) == missing
+    assert set(regions) == {deployment.placement[r] for r in missing}
     assert sum(record["route"] == "local_sram" for record in records) == 40
     assert sum(record["route"] == "peer_device_sram" for record in records) == 40
     assert [sum(record["consumer"]["device"] == device for record in records) for device in deployment.device_ids] == [
@@ -129,9 +130,7 @@ def _check_consumer(worker, deployment, source_payloads, expected):
     actual = _outputs(deployment)["weights"]
     compare(actual, expected, exact=True)
     assert deployment.transfers is not None
-    assert deployment.transfers.region_binding.publications == (None,) * len(
-        deployment.transfers.region_binding.regions
-    )
+    assert all(e.device_id in deployment.device_ids for pair in deployment.transfers.transfers for e in pair)
     return dict(
         result_sha256=_digest(actual.tobytes()),
         full_reduction_replicas=1,
@@ -144,7 +143,7 @@ def _check_consumer(worker, deployment, source_payloads, expected):
 def _generation(
     worker,
     hc_handle,
-    entry,
+    compiled,
     work,
     generation,
     members,
@@ -187,6 +186,7 @@ def _generation(
     )
     producer_config = _config(work, f"generation-{generation}-hc-live", chip_level)
     consumer_config = _config(work, f"generation-{generation}-weights", chip_level)
+    consumer_config.enable_dep_gen = True
 
     # The same real binding recomputes the normalized input on Device. The caller
     # performs no wait, done query, Worker query, copy or registration in between.
@@ -196,9 +196,7 @@ def _generation(
         inputs,
         arena_offset=16 * 1024 * 1024,
         placement=rows,
-        global_offset=8 * 1024 * 1024,
-        build_dir=work / "transfer-build",
-        pto_isa_root=None,
+        upstream=binding,
         device_ids=device_ids,
     )
 
@@ -206,8 +204,8 @@ def _generation(
     assert _read_source(worker, endpoints)[0] == payloads
     if rows is not None:
         _check_arenas(deployment, rows, members)
-        for owner, _, destination, _ in deployment.transfers.receivers:
-            rank = members.index(owner)
+        for src, destination in deployment.transfers.transfers:
+            rank = next(i for i, ep in endpoints.items() if ep == src)
             child, core = deployment.placement[rank]
             check_endpoint(worker, destination, device_ids, child, core)
             assert destination == deployment.inputs[rank]
@@ -216,13 +214,16 @@ def _generation(
     addresses = [address.base for address in deployment.addresses]
     if previous_addresses is not None:
         assert addresses == previous_addresses
+    entry = compiled.register(deployment)
     completion = deployment.launch(entry, config=consumer_config)
-    completion.wait(timeout=600)
+    entry.wait(completion, timeout=600)
+    check_projection(consumer_config.output_prefix, device_ids, binding=deployment, entry=entry.handle)
     if rows is not None:
-        _check_launches(consumer_config, entry, rows, device_ids)
+        _check_launches(consumer_config, entry, rows, device_ids, deployment.transfers)
     checks = _check_consumer(worker, deployment, payloads, expected)
     assert _read_source(worker, endpoints)[0] == payloads
-    binding["batch"].close()
+    entry.retire(completion)
+    deployment.batch.close()
     return (
         dict(
             generation=generation,
@@ -238,7 +239,6 @@ def _generation(
             producer_arena_bytes=ARENA_BYTES,
             producer_arena_offset=0,
             consumer_arena_offset=16 * 1024 * 1024,
-            consumer_global_offset=8 * 1024 * 1024,
             source_field=FIELDS["norm"],
             final_output_logical_rank=37,
             final_output_member=members[37],
@@ -283,7 +283,6 @@ def run_resident(work, *, placement=None, chip_level=0, platform="wsesim", devic
             num_sub_workers=0,
         )
         hc_handle = worker.register(hc_callable)
-        entry = compiled.register(worker)
         worker.init()
         # Logical K64 ranks retain their source order; only physical placement
         # swaps Device 0/1 within each quartet. Device 2/3 remain local routes.
@@ -293,7 +292,7 @@ def run_resident(work, *, placement=None, chip_level=0, platform="wsesim", devic
             record, addresses = _generation(
                 worker,
                 hc_handle,
-                entry,
+                compiled,
                 work,
                 generation,
                 members,

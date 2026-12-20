@@ -6,8 +6,7 @@ The single-Core entry uses four PEs. Each of its three FP32 input rows
 has 128 channels. Inputs include BF16 gamma `[128]`, FP32 sine and cosine
 `[3,64]` and a BF16 transposed Hadamard matrix `[128,128]`.
 The result owner exports BF16 RoPE and transform values, packed records,
-payloads and scales. Diagnostics can also expose BF16 Norm and FP32 Cube
-results.
+payloads and scales.
 
 Reduced values round to BF16 before squaring in FP32. Each 32-channel
 quarter uses five adjacent tree levels. The four sums combine as
@@ -40,14 +39,14 @@ rank or one contiguous live slice per C2 shard. C2 supplies four rows,
 so each gather reads 512 of the producer's 1,024 allocated bytes. Each
 of the eight `input_k64` observations includes the full zero tail.
 K verifies the original C2 publication and its ordered endpoint identities
-before uploading any metadata. It rechecks the same image before submission
-and holds the live prefixes through the final consumer callback.
-A later write or replay requires a fresh publication and a new K binding.
+before uploading metadata. It rechecks the same image before submission
+and holds the live prefixes through the final consumer. A replacement
+publication requires a new K binding.
 External X bindings cover the complete padded tensor. The same segment
 gather reads only the live rows from each K64 shard. The destination
-allocation supplies the zero-filled tail. In the full layer the final C2
-owners write four live rows into the K tile itself. Only the remaining
-124 rows receive a static zero fill.
+allocation supplies the zero-filled tail. In a composed graph the final
+compressor writes four or eight live rows into the K tile itself.
+Only the remaining 124 or 120 rows receive a static zero fill.
 
 The result owner exports FP32 partials, BF16 RoPE and output views,
 and `[rows,68]` U8 records. In Indexer mode 2, output aliases RoPE.
@@ -68,11 +67,13 @@ For cache-bound launches, the final Block barrier joins four record
 writers on the result owner. The full layer uses a fourth Group
 rendezvous before every K Core reads its 68-byte source record and
 writes both layouts locally. The fifth rendezvous retires these writes.
-Independent cache callers supply their own replica placements. Their
-dependent native transfer fans out each row's 64 code bytes and four
-E8M0 bytes to every replica. Each source
-interval is read directly by every visible consumer. Only cross-domain
-readers need an explicitly granted GM publication.
+Independent cache callers supply their own replica placements. A native
+exchange in the same graph brings each row's 64 code bytes and four
+E8M0 bytes to every replica once. A receiving PE stores both layouts
+from that load. All participants share one physical memory domain.
+Only child zero is dispatched for a purely local projection or postprocess.
+The grouped invocation includes all participating Devices when real
+predecessors or cache destinations require them.
 The split and combined layouts use independent 128-row page maps.
 Each combined block stores eight code rows followed by eight scale rows
 in 544 bytes. Every destination write completes before consumers read

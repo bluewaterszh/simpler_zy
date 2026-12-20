@@ -9,17 +9,21 @@
 
 """Native public compilation and registration interface."""
 
-from dataclasses import dataclass
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, CoreCallable
+from simpler.task_interface import CoreCallable
+from simpler.worker import RunHandle
+from simpler.wse import SramBinding
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...common import fixed_global_regions as storage
-from ...common.host_binding import invocation_args, registering
-from .kernels.orchestration import deploy, layout
+from ...common import indexer_exchange, indexer_runtime
+from ..qa_norm import program as qa_norm
+from .kernels.orchestration import deploy
+from .kernels.orchestration.qa_norm_input import pending_source
+
+__all__ = ["prepare", "build"]
 
 
 class Compiler(KernelCompiler):
@@ -28,29 +32,6 @@ class Compiler(KernelCompiler):
             *super()._sim_incore_compile_flags(core_type),
             "-ffp-contract=off",
         ]
-
-
-@dataclass
-class Program:
-    cores: tuple
-    orchestration: bytes
-
-    def register(self, worker, counts, *, kernel_id=0):
-        with registering(worker) as keep:
-            return {
-                count: keep(
-                    worker.register(
-                        ChipCallable.build(
-                            signature=SIGNATURE(count),
-                            func_name="aicpu_orchestration_entry",
-                            config_name="aicpu_orchestration_config",
-                            binary=self.orchestration,
-                            children=CHILDREN(self.cores, kernel_id),
-                        )
-                    )
-                )
-                for count in sorted(set(counts))
-            }
 
 
 def build_core(platform="wsesim", *, build_dir, pto_isa_root=None):
@@ -69,78 +50,78 @@ def build_core(platform="wsesim", *, build_dir, pto_isa_root=None):
     )
 
 
-def build(platform="wsesim", *, build_dir, pto_isa_root=None):
-    core = build_core(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
-    root = Path(__file__).parent / "kernels"
-    compiler = Compiler(platform)
-    return Program(
-        (core,),
-        compiler.compile_orchestration(
-            "host_build_graph", str(root / "orchestration/orchestration.cpp"), build_dir=str(build_dir)
-        ),
+def build(platform="wsesim", *, build_dir, pto_isa_root=None, with_qa=False):
+    root = Path(build_dir)
+    options = dict(platform=platform, pto_isa_root=pto_isa_root)
+    exchange = indexer_exchange.build_core(build_dir=root / "exchange", **options)
+    cores = dict(q=build_core(build_dir=root / "q", **options), exchange=exchange, producer=exchange)
+    if with_qa:
+        cores["qa"] = qa_norm.build_core(build_dir=root / "qa", **options)
+    return indexer_runtime.Program(
+        platform, root, Path(__file__).parent / "kernels/orchestration/orchestration.cpp", cores
     )
-
-
-def SIGNATURE(count):
-    return [D.INOUT, D.IN, D.IN] * count + [D.SCALAR] * layout.SCALARS
-
-
-def CHILDREN(cores, kernel_id=0):
-    return [(kernel_id, cores[0])]
-
-
-__all__ = ["prepare", "build"]
-
-
-class Binding(deploy.Binding):
-    def launch(self, orch, handles, gather_handles, config, *, dependencies=()):
-        self.validate()
-        if not set(self.counts).issubset(handles) or any(
-            not plan.counts.issubset(gather_handles) for plan in self.gathers
-        ):
-            raise ValueError("missing Q or transport handle")
-        if self.deferred_input and not dependencies:
-            raise ValueError("QR declared producer stage requires actual TaskHandle dependencies")
-        storage.begin_writes(self.worker, self.writes)
-        ready = (*dependencies, *self.input_dependencies)
-        if not self.arguments:
-            for exchange in self.gathers:
-                ready = exchange.launch(orch, gather_handles, config, dependencies=ready)
-            return ready
-        ready = self.gathers[0].launch(orch, gather_handles, config, dependencies=ready)
-        for arguments, phases in zip(self.arguments, ((1,), (2, 3)), strict=True):
-            invocations = [invocation_args(args, ready) for args in arguments]
-            ready = (
-                orch.submit_next_level_group(handles[self.counts[0]], invocations, config, workers=list(range(4))),
-            )
-            for phase in phases:
-                if phase < len(self.gathers):
-                    ready = self.gathers[phase].launch(orch, gather_handles, config, dependencies=ready)
-        return ready
-
-
-def plan(worker, inputs, **kwargs):
-    return deploy.prepare(worker, inputs, binding_type=Binding, **kwargs)
 
 
 def prepare(
     worker,
     inputs,
     *,
-    memories=None,
     device_ids=(0, 1, 2, 3),
-    global_offset=0x50000000,
     arena_offset=0x10000,
     placement=None,
+    producer=(),
+    qa_inputs=None,
+    token_count=8,
 ):
-    bound = plan(
-        worker,
-        inputs,
-        memories=memories,
-        device_ids=device_ids,
-        global_offset=global_offset,
-        arena_offset=arena_offset,
-        placement=placement,
-    )
-    bound.uploads.initialize()
-    return bound
+    source = inputs.get("qr_source")
+    if source is not None and isinstance(source.get("ready_after_task"), RunHandle):
+        source["ready_after_task"].wait()
+    devices = tuple(device_ids)
+    with SramBinding(worker) as batch:
+        qa = None
+        if qa_inputs is not None:
+            if source is not None or producer:
+                raise ValueError("Indexer Q requires exactly one QR producer")
+            qa = qa_norm.prepare(worker, qa_inputs, batch=batch, device_ids=devices, token_count=token_count)
+            inputs = dict(inputs, qr_source=pending_source(qa))
+        if producer:
+
+            def key(e):
+                return e.address.identity, e.address.base, e.nbytes, e.child, e.core
+
+            if source is None or {key(e.target) for e in producer} != {
+                key(r[name]) for r in source["shards"] for name in ("payload", "scale")
+            }:
+                raise ValueError("Q fixture must produce exactly the declared QR shards")
+        fixture = indexer_exchange.prepare(
+            batch, ((e.source, e.target) for e in producer), device_ids=devices, kernel=120, group=1
+        )
+        binding = deploy.prepare(
+            batch,
+            inputs,
+            device_ids=devices,
+            placement=placement,
+            arena_offset=arena_offset,
+            pending=qa is not None or fixture is not None,
+        )
+        binding.qa = qa
+        binding.fixture = fixture
+        kernels = dict(exchange=inputs.get("gather_kernel_id", 1))
+        if inputs["mode"]:
+            kernels["q"] = inputs.get("kernel_id", 0)
+        if qa is not None:
+            kernels["qa"] = qa_norm.KERNEL_ID
+        if fixture is not None:
+            kernels["producer"] = fixture.kernel
+        stages = binding.stages()
+        stages["producer"] = indexer_runtime.arguments(fixture)
+        stages["qa"] = tuple(qa_norm.arguments(qa, c) for c in range(4)) if qa is not None else indexer_runtime.empty()
+        binding.root = indexer_runtime.Root(
+            batch,
+            devices,
+            stages,
+            kernels,
+            operands=(indexer_exchange.operand(batch, e) for e in binding.arenas),
+            dependencies=binding.input_dependencies,
+        )
+    return binding

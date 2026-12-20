@@ -10,7 +10,6 @@
 """Native normalized-X descriptors corresponding to the original public source."""
 
 from .....common.host_binding import resident_dependencies
-from .....common.peer_binding import Region
 from .....common.tensor_transfer import Endpoint
 
 
@@ -67,19 +66,3 @@ def validate_source(worker, source):
         **({"producer_stage": stage} if stage is not None else {"completion": source["completion"]}),
         dependencies=dependencies,
     )
-
-
-def transfers(source, members, memories, count):
-    regions = []
-    spans = [[] for _ in range(count)]
-    for rank, dst in enumerate(members):
-        shard = source["shards"][rank]
-        owner, endpoint, stride = shard["owner"], shard["endpoint"], shard.get("row_stride_bytes", 128)
-        offset = endpoint.address.base - memories[endpoint.child].get_base_addr(coreid=endpoint.core).base
-        if stride == 128:
-            regions.append(Region(owner, offset, endpoint.slice(0, 1024)))
-        for row in range(8):
-            if stride != 128:
-                regions.append(Region(owner, offset + row * stride, endpoint.slice(row * stride, 128)))
-            spans[dst].append((owner, offset + row * stride, 128 * row, 128))
-    return regions, spans

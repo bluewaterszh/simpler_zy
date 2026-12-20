@@ -9,10 +9,28 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "deploy.h"
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &a) {
-    return {.expected_arg_count = static_cast<int>(dsv41::q::Fields * a.scalar<unsigned>(0) + dsv41::q::Scalars)};
+#include "../../../qa_norm/kernels/orchestration/deploy.h"
+#include "../../../../common/indexer_runtime.h"
+
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
+    return {.expected_arg_count = dsv41::indexer::RootWindows};
 }
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
-    dsv41::orchestration::Composition graph;
-    dsv41::q::deploy(graph, a);
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
+    using namespace dsv41;
+    indexer::validate(root);
+    orchestration::Composition graph;
+    auto qa = index_bindings::qa(root);
+    orchestration::Tasks ready;
+    if (qa->value.tensor_count()) ready = graph.call(qa->value, qa_norm::deploy);
+    auto source = index_bindings::producer(root);
+    ready = indexer_exchange::deploy(graph, source->value, ready);
+    auto input = index_bindings::qr(root);
+    auto projected = index_bindings::qb(root);
+    auto rope = index_bindings::rope(root);
+    auto post = index_bindings::post(root);
+    auto latent = index_bindings::latent(root);
+    auto weight = index_bindings::weight(root);
+    q::deploy(
+        graph, q::Route{input->value, projected->value, rope->value, post->value, latent->value, weight->value}, ready
+    );
 }
