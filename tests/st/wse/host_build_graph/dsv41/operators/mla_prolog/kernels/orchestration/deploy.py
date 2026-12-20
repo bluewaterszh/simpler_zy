@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from simpler.task_interface import DataType, TaskArgs, TaskHandle, TensorArgType
 from simpler.worker import RunHandle
 
-from .....common.deployment import FA_GROUPS, allocate_frames, core_lists, pack_core_list, require_die
+from .....common.deployment import FA_GROUPS, FrameInputs, allocate_frames, core_lists, pack_core_list, require_die
 from .....common.host_binding import tensor_endpoint
 from .....common.orchestration.native_arguments import NativeBindings
 from .....common.peer_binding import prepare_sram_peers
@@ -201,6 +201,7 @@ def prepare(
             raise ValueError("delivery requires one ordered source list per target")
         for first, group in groups.items():
             prepare_sram_peers(batch, name=name, sources=sources[first : first + width], targets=group)
+        FrameInputs(batch).retain(cleanup, (v for group in groups.values() for v in group))
         delivery[name] = (targets, tuple(tables))
 
     def ranked(rows, windows):

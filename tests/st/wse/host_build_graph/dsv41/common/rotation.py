@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 import numpy as np
 from simpler.wse import SramBinding, SramOperand
 
+from .deployment import FrameInputs
+from .fixed_global_regions import Image
 from .host_binding import bf16_bytes
 
 
@@ -30,12 +32,16 @@ class RotationReplica:
     view: SramOperand
     coefficients: bytes
     _live: bool = field(default=False, init=False, compare=False)
+    _image: Image = field(init=False, compare=False, repr=False)
 
     def __post_init__(self):
-        self.batch.write(self.view, self.coefficients)
+        inputs = FrameInputs(self.batch)
+        inputs.write(self.view, self.coefficients)
+        object.__setattr__(self, "_image", inputs.retain(self.batch))
 
     def retain_initialized(self, cleanup):
         """Called only after the producer's initialization context exits successfully."""
+        self._image.retain(self.batch.worker, cleanup)
         cleanup.callback(object.__setattr__, self, "_live", False)
         object.__setattr__(self, "_live", True)
 
@@ -44,6 +50,7 @@ class RotationReplica:
             raise ValueError("stale rotation replica")
         if self.batch.worker is not batch.worker:
             raise ValueError("rotation replica belongs to another Worker")
+        self._image.require(batch.worker, 0)
         if self.batch is batch:
             return self.view
         if not self._live:

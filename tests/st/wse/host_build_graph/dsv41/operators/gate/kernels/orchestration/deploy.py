@@ -139,8 +139,9 @@ def prepare(batch, inputs, device_ids, placement, pending):
                 plan.sizes.update(scratch=6464, selection=48)
         if rank in ROLES:
             words[rank] |= _dispatch(plan, *ROLES[rank], cap, routes, q, s)
-    result = reserve(batch, device_ids, owners, plans)
+    result, static = reserve(batch, device_ids, owners, plans)
     _tables(plans, scores, sources)
+    static.retain(result["cleanup"])
     result.update(capacity=cap, words=words, scores=scores, external_rows=len(q), sources=sources)
     return result
 

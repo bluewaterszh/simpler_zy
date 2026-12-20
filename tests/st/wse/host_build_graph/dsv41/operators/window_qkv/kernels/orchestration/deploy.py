@@ -11,7 +11,7 @@
 
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from .....common.deployment import allocate_frames, core_lists, pack_core_list, require_die
+from .....common.deployment import FrameInputs, allocate_frames, core_lists, pack_core_list, require_die
 from .....common.host_binding import tensor_endpoint as endpoint
 from .....common.peer_binding import prepare_sram_peers
 from .....common.rotation import RotationReplica
@@ -51,6 +51,7 @@ def prepare(  # noqa: PLR0912
     rows = tuple(q + v for q, v in zip(query, kv, strict=True))
     sizes = ([QUERY_BYTES] * 16 + [KV_BYTES + 1600] * 8 + [KV_BYTES - 2048 + 1600] * 2,) * 4
     frames, cleanup = allocate_frames(batch, memories, rows, sizes)
+    initial = FrameInputs(batch)
     allocations = tuple(dict(zip(row, frame, strict=True)) for row, frame in zip(rows, frames, strict=True))
     windows = [{} for _ in rows]
     partials, tables = [], []
@@ -94,7 +95,7 @@ def prepare(  # noqa: PLR0912
                 value = value[128 * index : 128 * (index + 1)]
             elif name == "skv":
                 value = value[:, 4 * index : 4 * index + 4]
-            batch.write(field, value.tobytes())
+            initial.write(field, value.tobytes())
         if is_q:
             batch.runtime_write(view(*FIELDS["query"]))
         else:
@@ -108,6 +109,7 @@ def prepare(  # noqa: PLR0912
         rotations.append(rotation)
         replicas.append(RotationReplica(batch, rotation, coefficients))
     peers = prepare_sram_peers(batch, name="KV", sources=partials, targets=tables)
+    initial.retain(cleanup, tables)
     outputs = {}
     for name, shape, dtype, cores in (
         ("query", (8, 512), DataType.BFLOAT16, query),

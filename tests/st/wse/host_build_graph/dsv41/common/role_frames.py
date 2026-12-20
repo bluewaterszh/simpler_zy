@@ -13,7 +13,7 @@ import struct
 
 from simpler.task_interface import DataType
 
-from .deployment import allocate_frames, require_die
+from .deployment import FrameInputs, allocate_frames, require_die
 from .peer_binding import prepare_sram_peers
 from .tensor_transfer import Endpoint
 
@@ -60,20 +60,23 @@ class Frame:
     def peers(self, name, sources):
         if len(sources) != self.tables[name]:
             raise ValueError("source count differs from local table capacity")
-        prepare_sram_peers(self.batch, name=name, sources=sources, targets=[self.view(name)])
+        table = self.view(name)
+        prepare_sram_peers(self.batch, name=name, sources=sources, targets=[table])
+        self.inputs.views.append(table)
 
-    def initialize(self, batch, address, size, child, core, device):
-        self.batch = batch
+    def initialize(self, inputs, address, size, child, core, device):
+        self.inputs = inputs
+        self.batch = batch = inputs.batch
         self.arena = Endpoint(address, size, child, core, device)
         for name in self.sizes:
             if name in self.payloads:
-                batch.write(self.view(name), self.payloads[name])
+                inputs.write(self.view(name), self.payloads[name])
             elif name not in self.tables:
                 cursor = 0
                 for start, data in self.initial.get(name, ()):
                     if start > cursor:
                         batch.runtime_write(self.view(name, cursor, start - cursor))
-                    batch.write(self.view(name, start, len(data)), data)
+                    inputs.write(self.view(name, start, len(data)), data)
                     cursor = start + len(data)
                 if cursor < self.sizes[name]:
                     batch.runtime_write(self.view(name, cursor, self.sizes[name] - cursor))
@@ -88,11 +91,12 @@ def reserve(batch, device_ids, owners, plans):
     for owner, plan in zip(owners, plans, strict=True):
         sizes[owner] = plan.layout()
     windows, cleanup = allocate_frames(batch, memories, [range(30)] * 4, [sizes[i : i + 30] for i in range(0, 120, 30)])
+    inputs = FrameInputs(batch)
     frames = [None] * 120
     for owner, plan in zip(owners, plans, strict=True):
         child, core = divmod(owner, 30)
-        frames[owner] = plan.initialize(batch, windows[child][core], sizes[owner], child, core, device_ids[child])
-    return dict(
+        frames[owner] = plan.initialize(inputs, windows[child][core], sizes[owner], child, core, device_ids[child])
+    binding = dict(
         worker=batch.worker,
         batch=batch,
         cleanup=cleanup,
@@ -101,3 +105,4 @@ def reserve(batch, device_ids, owners, plans):
         plans=plans,
         frames=tuple(frames),
     )
+    return binding, inputs

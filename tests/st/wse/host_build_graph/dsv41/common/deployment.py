@@ -33,6 +33,7 @@ __all__ = [
     "require_die",
     "core_lists",
     "allocate_frames",
+    "FrameInputs",
     "place_blocks",
     "pack_core_list",
     "CORE_LIST_WORDS",
@@ -149,6 +150,29 @@ def balanced_expert_placement(device_ids=(0, 1, 2, 3), *, remapped=False, placem
         result.append((actual_child, core, physical[child]))
     slots = place_blocks(((child, core) for child, core, _ in result), placement)
     return tuple((child, core, devices[child]) for child, core in slots)
+
+
+class FrameInputs:
+    """Keep the actual static writes and peer tables with the frame's last owner."""
+
+    def __init__(self, batch):
+        self.batch = batch
+        self.views = []
+
+    def write(self, view, data):
+        self.batch.write(view, data)
+        self.views.append(view)
+
+    def retain(self, cleanup, tables=()):
+        self.views.extend(tables)
+        spans = tuple(storage.region("frame input", view.address, view.nbytes) for view in self.views)
+        storage.begin_writes(self.batch.worker, spans)
+        image = storage.Image(self.batch.worker, spans)
+        # The frame stack moves between completed producers and their readers.
+        # Its callback keeps the image alive even when the first batch retires.
+        image.retain(self.batch.worker, cleanup)
+        self.views.clear()
+        return image
 
 
 def allocate_frames(batch, memories, rows, sizes):

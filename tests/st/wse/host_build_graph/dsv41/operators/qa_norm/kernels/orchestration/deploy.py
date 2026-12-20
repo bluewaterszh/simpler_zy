@@ -11,7 +11,7 @@
 
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from .....common.deployment import allocate_frames, core_lists, pack_core_list, require_die
+from .....common.deployment import FrameInputs, allocate_frames, core_lists, pack_core_list, require_die
 from .....common.host_binding import tensor_endpoint as endpoint
 from .layout import ARENA_BYTES, CODES_BYTES, FIELDS
 
@@ -37,6 +37,7 @@ def prepare(batch, inputs, *, device_ids=(0, 1, 2, 3), cores=None, token_count=8
     length = ARENA_BYTES if publish_bf16 else CODES_BYTES
     host_offset = (length + 63) // 64 * 64
     allocations, cleanup = allocate_frames(batch, memories, placement, length if distributed else host_offset + 20480)
+    initial = FrameInputs(batch)
     allocations = tuple(dict(zip(cores, row, strict=True)) for cores, row in zip(placement, allocations, strict=True))
     windows = []
     bound = []
@@ -52,7 +53,7 @@ def prepare(batch, inputs, *, device_ids=(0, 1, 2, 3), cores=None, token_count=8
                 return batch.view(start.tensor((n,), DataType.UINT8), address=start, child=c, core=k)
 
             targets[core] = base.tensor((length,), DataType.UINT8)
-            batch.write(view(*FIELDS["gamma"]), gamma[256 * (rank % 10) : 256 * (rank % 10 + 1)])
+            initial.write(view(*FIELDS["gamma"]), gamma[256 * (rank % 10) : 256 * (rank % 10 + 1)])
             if publish_bf16:
                 batch.runtime_write(view(*FIELDS["qr"]))
             batch.runtime_write(view(FIELDS["qr_codes"][0], 132))
@@ -74,7 +75,7 @@ def prepare(batch, inputs, *, device_ids=(0, 1, 2, 3), cores=None, token_count=8
             else:
                 start = base + host_offset
                 replicas[core] = start.tensor((8, 1280), DataType.BFLOAT16)
-                batch.write(batch.view(replicas[core], address=start, child=child, core=core), qa)
+                initial.write(batch.view(replicas[core], address=start, child=child, core=core), qa)
         windows.append(targets)
         bound.append(dict(qa=replicas))
     specs = {
@@ -97,6 +98,7 @@ def prepare(batch, inputs, *, device_ids=(0, 1, 2, 3), cores=None, token_count=8
         for name, (shape, dtype) in specs.items()
         if name != "qr" or publish_bf16
     }
+    initial.retain(cleanup)
     return Binding(
         worker=worker,
         device_ids=devices,

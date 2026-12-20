@@ -11,7 +11,7 @@
 
 from simpler.task_interface import DataType as DT
 
-from .....common.deployment import allocate_frames, place_blocks, require_die
+from .....common.deployment import FrameInputs, allocate_frames, place_blocks, require_die
 from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
 from . import layout as L
@@ -45,7 +45,8 @@ def _sources(batch, inputs, devices, pending):
     return resident
 
 
-def _initialize(batch, address, slot, device, rank, inputs, resident, mask):
+def _initialize(initial, address, slot, device, rank, inputs, resident, mask):
+    batch = initial.batch
     child, core = slot
 
     def region(offset, count):
@@ -59,7 +60,7 @@ def _initialize(batch, address, slot, device, rank, inputs, resident, mask):
         (L.BIAS, inputs["bias"]),
         (L.GAMMA, inputs["gamma"][col].tobytes()),
     ):
-        batch.write(region(start, len(payload)), payload)
+        initial.write(region(start, len(payload)), payload)
     batch.runtime_write(region(L.Z, L.TABLE - L.Z))
     remote = sum(size for index, (_, size, _, _) in enumerate(FIELDS) if mask & (1 << index))
     if remote:
@@ -74,7 +75,7 @@ def _initialize(batch, address, slot, device, rank, inputs, resident, mask):
             value = resident[name][rank].tensor
         else:
             payload = inputs[name] if name == "coeff" else inputs[name][..., col].tobytes()
-            batch.write(region(cursor, size), payload)
+            initial.write(region(cursor, size), payload)
             value = (address + cursor).tensor(shape, dtype)
             cursor += size
         operands.append(value)
@@ -108,14 +109,16 @@ def prepare(batch, inputs, *, device_ids, owners, placement, pending):
         masks.append(mask)
         sizes.append(size)
     windows, cleanup = allocate_frames(batch, memories, rows, tuple(tuple(sizes[r] for r in local) for local in ranks))
+    initial = FrameInputs(batch)
     by_child = tuple(map(iter, windows))
     addresses = tuple(next(by_child[child]) for child, _ in slots)
     plans = [
-        _initialize(batch, address, slot, device_ids[slot[0]], rank, inputs, resident, masks[rank])
+        _initialize(initial, address, slot, device_ids[slot[0]], rank, inputs, resident, masks[rank])
         for rank, (address, slot) in enumerate(zip(addresses, slots, strict=True))
     ]
     blocks, frames, stats, tables = zip(*plans, strict=True)
     prepare_sram_peers(batch, name="HC statistics", sources=stats, targets=tables)
+    initial.retain(cleanup, tables)
     outputs = {
         name: tuple(
             Endpoint(address + offset, size, child, core, device_ids[child])

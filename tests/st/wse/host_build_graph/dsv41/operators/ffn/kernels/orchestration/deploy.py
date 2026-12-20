@@ -147,7 +147,7 @@ def prepare(batch, inputs, payload, capacity, device_ids, placement, pending):
                 for key, width in (("q", 2304), ("s", 72)):
                     plans[rank].initialize_range(f"{slot}_{key}", rows * width, bytes((capacity - rows) * width))
             plans[group[0]].initialize_range(f"{slot}_output", rows * 10240, bytes((capacity - rows) * 10240))
-    result = reserve(batch, device_ids, owners, plans)
+    result, static = reserve(batch, device_ids, owners, plans)
     for plan, views in zip(plans, sources, strict=True):
         for slot, view in views.items():
             plan.peers(f"{slot}_source", [view])
@@ -158,6 +158,7 @@ def prepare(batch, inputs, payload, capacity, device_ids, placement, pending):
         plans[group[0]].peers(
             f"{slot}_published", [plans[r].view(f"{slot}_local") for r in (sorted(group) if keep else group)]
         )
+    static.retain(result["cleanup"])
     result.update(capacity=capacity, keep_down_shards=keep, words=words, sources=sources)
     return result
 

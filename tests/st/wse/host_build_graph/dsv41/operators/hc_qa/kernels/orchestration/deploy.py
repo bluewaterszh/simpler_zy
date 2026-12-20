@@ -12,7 +12,7 @@
 import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from .....common.deployment import allocate_frames, core_lists, pack_core_list, require_die
+from .....common.deployment import FrameInputs, allocate_frames, core_lists, pack_core_list, require_die
 from .....common.host_binding import resident_dependencies
 from .....common.host_binding import tensor_endpoint as endpoint
 from .....common.peer_binding import prepare_sram_peers
@@ -70,6 +70,7 @@ def prepare(batch, inputs, *, device_ids, cores, rms_epsilon, group_id, pending_
     memories = require_die(batch.worker, devices)
     sources = _sources(batch, inputs, devices)
     frames, cleanup = allocate_frames(batch, memories, rows, ARENA_BYTES + 3200)
+    initial = FrameInputs(batch)
     allocations = [dict(zip(row, frame, strict=True)) for row, frame in zip(rows, frames, strict=True)]
     arenas, tables = [], []
     mask = int("x" in sources) + 2 * int("pre_mix" in sources)
@@ -108,13 +109,13 @@ def prepare(batch, inputs, *, device_ids, cores, rms_epsilon, group_id, pending_
             elif name == "wqa":
                 # The tenth panel per PE is part of the observable Cube input.
                 panels = np.pad(data[:, col].reshape(4, 10, 64, 32), ((0, 0), (0, 0), (0, 64), (0, 0)))
-                batch.write(view(FIELDS["cube_a"][0] + 1024, 16384), panels[:, 9].tobytes())
+                initial.write(view(FIELDS["cube_a"][0] + 1024, 16384), panels[:, 9].tobytes())
                 data = panels[:, :9]
             elif name == "fn":
                 data = data[:, col]
             elif name == "wscale":
                 data = np.pad(data[:, pair], ((0, 0), (0, 2)), constant_values=127)
-            batch.write(target, data.tobytes())
+            initial.write(target, data.tobytes())
             if name in ("x", "pre_mix"):
                 fields.append(target.tensor)
         operands.append(fields)
@@ -127,10 +128,11 @@ def prepare(batch, inputs, *, device_ids, cores, rms_epsilon, group_id, pending_
             ):
                 offset = FIELDS[name][0] + token * stride
                 batch.runtime_write(view(offset, width))
-                batch.write(view(offset + width, stride - width), bytes([pad]) * (stride - width))
+                initial.write(view(offset + width, stride - width), bytes([pad]) * (stride - width))
             # Only the 24 coefficients and two squared sums take part in the collective.
             batch.runtime_write(view(FIELDS["statistics"][0] + token * 128, 26 * 4))
     peers = prepare_sram_peers(batch, name="HC", sources=arenas, targets=tables)
+    initial.retain(cleanup, tables)
     outputs = {
         name: dict(
             windows=tuple(

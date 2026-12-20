@@ -12,7 +12,7 @@
 import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from .....common.deployment import FA_GROUPS, allocate_frames, core_lists, pack_core_list, require_die
+from .....common.deployment import FA_GROUPS, FrameInputs, allocate_frames, core_lists, pack_core_list, require_die
 from .....common.host_binding import tensor_endpoint as endpoint
 from .....common.peer_binding import prepare_sram_peers
 from .layout import ARENA_BYTES, FIELDS, WINDOW_BYTES
@@ -71,6 +71,7 @@ def prepare(batch, inputs, *, device_ids, cores, group_id, rms_epsilon):
         raise ValueError("cache RMS epsilon must be finite and positive")
     resident, sizes = _sources(batch, inputs, placement)
     frames, cleanup = allocate_frames(batch, memories, placement, sizes)
+    static = FrameInputs(batch)
     allocations = tuple(dict(zip(row, frame, strict=True)) for row, frame in zip(placement, frames, strict=True))
     bound = [dict(kv_sum=[], rotation=[], gamma=[]) for _ in devices]
     shards = []
@@ -94,7 +95,7 @@ def prepare(batch, inputs, *, device_ids, cores, group_id, rms_epsilon):
             else:
                 cursor += data.nbytes
             tensor = start.tensor(data.shape, SPECS[name][1])
-            batch.write(batch.view(tensor, address=start, child=child, core=core), data.tobytes())
+            static.write(batch.view(tensor, address=start, child=child, core=core), data.tobytes())
             bound[child][name].append(tensor)
     receivers = tuple(tuple(core for core in range(30) if core % 3 != 2) for _ in devices)
     replicas, release = allocate_frames(batch, memories, receivers, WINDOW_BYTES + 32 + 1280)
@@ -117,7 +118,7 @@ def prepare(batch, inputs, *, device_ids, cores, group_id, rms_epsilon):
                     target = batch.view(
                         start.tensor((last - first, 544), DataType.UINT8), address=start, child=child, core=core
                     )
-                    batch.write(target, initial[first * 544 : last * 544])
+                    static.write(target, initial[first * 544 : last * 544])
                 if last < 256:
                     start = base + last * 544
                     batch.runtime_write(
@@ -126,10 +127,11 @@ def prepare(batch, inputs, *, device_ids, cores, group_id, rms_epsilon):
                 first = last + 1
             start = base + WINDOW_BYTES
             slots.append(start.tensor((8,), DataType.UINT32))
-            batch.write(batch.view(slots[-1], address=start, child=child, core=core), updates_bytes)
+            static.write(batch.view(slots[-1], address=start, child=child, core=core), updates_bytes)
             start = start + 32
             tables.append(batch.view(start.tensor((1280,), DataType.UINT8), address=start, child=child, core=core))
     peers = prepare_sram_peers(batch, name="cache", sources=shards, targets=tables)
+    static.retain(cleanup, tables)
     outputs = {}
     for name, views, rows, layout in (
         ("shard", [{s.core: s for s in shards[c::4]} for c in range(4)], placement, "cache_rank_4local_plus_child"),

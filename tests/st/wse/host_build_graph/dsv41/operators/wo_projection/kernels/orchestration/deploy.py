@@ -11,7 +11,7 @@
 
 from simpler.task_interface import DataType
 
-from .....common.deployment import allocate_frames, core_lists, require_die
+from .....common.deployment import FrameInputs, allocate_frames, core_lists, require_die
 from .....common.peer_binding import prepare_sram_peers
 from . import layout as L
 
@@ -97,6 +97,7 @@ def prepare(batch, weights, activations, *, device_ids, placement=None, sources=
         for projection, length in zip(projections, writable, strict=True)
     ]
     windows, cleanup = allocate_frames(batch, memories, rows, tuple(tuple(sizes[c::4]) for c in range(4)))
+    initial = FrameInputs(batch)
     partials, tables, operands, arenas, outputs = [None] * 64, [], [], [], []
     for rank, (child, core) in enumerate(slots):
         address = windows[child][rank // 4]
@@ -121,7 +122,7 @@ def prepare(batch, weights, activations, *, device_ids, placement=None, sources=
         values = []
         for name, shape in L.WEIGHTS:
             view = field(cursor, shape)
-            batch.write(view, weights[name][projection].tobytes())
+            initial.write(view, weights[name][projection].tobytes())
             values.append(view.tensor)
             cursor += view.nbytes
         if pairs:
@@ -133,13 +134,14 @@ def prepare(batch, weights, activations, *, device_ids, placement=None, sources=
             for data in activations:
                 shard = data[projection // 8]
                 view = field(cursor, shard.shape)
-                batch.write(view, shard.tobytes())
+                initial.write(view, shard.tobytes())
                 activation.append(view.tensor)
                 cursor += view.nbytes
         if cursor != sizes[rank]:
             raise ValueError("WO frame layout mismatch")
         operands.append((*activation, *values))
     directory = prepare_sram_peers(batch, name="WO partials", sources=partials, targets=tables)
+    initial.retain(cleanup, tables)
     return dict(
         worker=worker,
         batch=batch,

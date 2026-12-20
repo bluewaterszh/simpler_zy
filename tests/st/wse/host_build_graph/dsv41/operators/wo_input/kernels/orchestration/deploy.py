@@ -14,7 +14,7 @@ from math import prod
 from simpler.task_interface import DataType, get_element_size
 from simpler.wse import SramOperand
 
-from .....common.deployment import allocate_frames, core_lists, require_die
+from .....common.deployment import FrameInputs, allocate_frames, core_lists, require_die
 from .....common.fixed_global_regions import native_span
 from .....common.tensor_transfer import Endpoint
 from . import layout as L
@@ -66,6 +66,7 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
         for child, row in enumerate(active)
     )
     windows, cleanup = allocate_frames(batch, memories, active, sizes)
+    initial = FrameInputs(batch)
     placement = tuple(
         (child, row[block]) for start in (0, 8) for child, row in enumerate(rows) for block in range(start, start + 8)
     ) + tuple((child, row[block]) for block in range(16, 30) for child, row in enumerate(rows))
@@ -79,7 +80,7 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
         owner = dict(child=child, core=core)
         if heads is not None:
             view = batch.view(address.tensor((8, 512), DataType.BFLOAT16), address=address, **owner)
-            batch.write(view, heads[rank])
+            initial.write(view, heads[rank])
         start = L.PACKET if heads is not None else L.HEADS
         runtime = address + start
         batch.runtime_write(batch.view(runtime.tensor((L.ARENA - start,), DataType.UINT8), address=runtime, **owner))
@@ -87,7 +88,7 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
         if table is None and coefficients is not None:
             target = address + L.ARENA
             table = batch.view(target.tensor((8, 32, 2), DataType.FLOAT32), address=target, **owner)
-            batch.write(table, coefficients)
+            initial.write(table, coefficients)
         if table is None:
             table = rotation[rank % len(rotation)]
             remote[child] |= 1 << block
@@ -96,6 +97,7 @@ def prepare(batch, *, device_ids, placement, sources, heads, replicas, coefficie
             target = address + offset
             operands[name].append(batch.view(target.tensor((8, size // 8), DataType.UINT8), address=target, **owner))
             outputs[name].append(Endpoint(address + offset, size, child, core, device_ids[child]))
+    initial.retain(cleanup)
     return dict(
         worker=batch.worker,
         batch=batch,
