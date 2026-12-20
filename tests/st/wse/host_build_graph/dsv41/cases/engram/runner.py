@@ -10,6 +10,7 @@
 """Observe Engram output views and every executed peer read."""
 
 import json
+import struct
 from pathlib import Path
 
 import numpy as np
@@ -28,7 +29,28 @@ from ..common.native_validation import read
 from . import application, golden
 
 
+def check_directories(binding):
+    if binding.all_masked:
+        assert binding.peers is None
+        return
+    directories = []
+    for r, (tensor, arena) in enumerate(zip(binding.peers.endpoints, binding.arenas, strict=True)):
+        n = 80 if r < 4 else 4
+        address, size = native_span(tensor)
+        assert size == 40 * n
+        owner = Endpoint(arena.address + (address - arena.address.base), size, arena.child, arena.core, arena.device_id)
+        data = read(binding.worker, owner, "u1", (size,)).tobytes()
+        expected = []
+        for source, ep in enumerate(binding.arenas[:n]):
+            span = 384 if source >= 4 else (L.ROWS + 192 if binding.write_lookup else 51072)
+            expected.append((ep.address.base, 0, span, ep.device_id, ep.core, 1, 0))
+        assert list(struct.iter_unpack("<QQQIIII", data)) == expected
+        directories.append(size)
+    assert sum(directories) == 24960
+
+
 def check_owners(binding, device_ids, owners, placement=None):
+    check_directories(binding)
     for rank, arena in enumerate(binding.arenas):
         child, core = owners[rank] % 4, owners[rank] // 4
         if placement is not None:
@@ -150,6 +172,7 @@ def verify_rejected_inputs_preserve_sram(worker, inputs, device_ids):
 
 def verify_handoff(worker, binding, inputs):
     stage = binding.stages["engram"]
+    check_directories(stage)
     front = binding.stages["front"]
     tail = binding.stages["hc_ffn"]
     resident = inputs.resident or {}

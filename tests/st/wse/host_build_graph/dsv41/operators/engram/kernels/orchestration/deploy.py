@@ -15,7 +15,7 @@ from simpler.task_interface import TaskArgs, TensorArgType
 from .....common import fixed_global_regions as storage
 from .....common import host_binding
 from .....common.deployment import CORES, allocate_frames, pack_core_list, place_blocks, require_die
-from .....common.peer_binding import prepare_sram_peers
+from .....common.peer_binding import SramPeerBinding, prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
 from . import layout as L
 
@@ -252,9 +252,13 @@ def _initialize(batch, frames, arenas, lookups, codes, scales, weight, mask, obs
         ):
             batch.write(view(batch, arena.slice(start, len(payload))), payload)
         sources.append(view(batch, arena.slice(0, extent)))
-        tables.append(view(batch, frames[r].slice(frames[r].nbytes - L.DIRECTORY, L.DIRECTORY)))
-    peers = prepare_sram_peers(batch, name="Engram", sources=sources, targets=tables)
-    return peers
+        n = L.directory(r)
+        tables.append(view(batch, frames[r].slice(frames[r].nbytes - n, n)))
+    roots = prepare_sram_peers(batch, name="Engram reduction", sources=sources, targets=tables[:LOOKUP_OWNERS])
+    readers = prepare_sram_peers(
+        batch, name="Engram readers", sources=sources[:LOOKUP_OWNERS], targets=tables[LOOKUP_OWNERS:]
+    )
+    return SramPeerBinding(roots.endpoints + readers.endpoints)
 
 
 def prepare(batch, inputs, sites, device_ids, *, offset, observe, live=(), targets=None, group_id=0):
@@ -268,7 +272,7 @@ def prepare(batch, inputs, sites, device_ids, *, offset, observe, live=(), targe
     codes, scales, weight = _prepare_weights(inputs)
     lengths = tuple(L.arena_bytes(r, observe, lookups[r][0] if r < LOOKUP_OWNERS else 0) for r in range(OWNERS))
     extra = (L.SHARD if initial else 0) + (L.SHARD if targets is None else 0)
-    sizes = tuple(n + L.DIRECTORY + extra for n in lengths)
+    sizes = tuple(n + L.directory(r) + extra for r, n in enumerate(lengths))
     bases = _frames(batch, memories, sites, sizes, offset)
     frames = tuple(Endpoint(a, n, *site) for a, n, site in zip(bases, sizes, sites, strict=True))
     arenas = tuple(frame.slice(0, n) for frame, n in zip(frames, lengths, strict=True))
@@ -277,7 +281,7 @@ def prepare(batch, inputs, sites, device_ids, *, offset, observe, live=(), targe
     else:
         y, _ = bind_residual(sites, dict(endpoints=targets))
     if initial:
-        x = tuple(frame.slice(frame.nbytes - L.DIRECTORY - L.SHARD, L.SHARD) for frame in frames)
+        x = tuple(frame.slice(frame.nbytes - L.directory(r) - L.SHARD, L.SHARD) for r, frame in enumerate(frames))
     protected = list(live)
     if not initial:
         protected.extend((f"x[{r}]", e) for r, e in enumerate(x))

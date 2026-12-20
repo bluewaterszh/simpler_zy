@@ -20,7 +20,6 @@ ROWS = KV + 5120
 CODES = ROWS + 768
 SCALES = CODES + 49152
 SHARD = 4096
-DIRECTORY = 80 * 40
 
 WINDOWS = 0
 MULTIPLIERS = 32
@@ -28,6 +27,10 @@ BUCKETS = 64
 OFFSETS = 160
 COUNT = 256
 TABLE_IDS = 260
+
+
+def directory(rank):
+    return (80 if rank < 4 else 4) * 40
 
 
 def lookup_base(rank, observe):

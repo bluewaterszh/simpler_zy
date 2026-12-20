@@ -35,7 +35,7 @@ four cross-Device barriers protect lookup publication, the last packet
 read and statistic production, the reduced values and the last gather.
 A Block barrier orders the four packet stripes before projection. The
 two BF16 V tiles remain local to their producing PEs until shared via
-TMOV. Each owner holds a 3200-byte direct SRAM peer directory. Only
+TMOV. The four reduction roots hold 3200-byte directories for all 80 sources. Each of the other 76 owners holds a 160-byte directory for its four readers, totaling 24960 bytes across the die. Only
 the four lookup owners reserve their actual table rows. Diagnostic KV
 and root lookup observations are allocated only when requested.
 
