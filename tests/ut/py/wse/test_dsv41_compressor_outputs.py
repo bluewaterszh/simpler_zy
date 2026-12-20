@@ -33,6 +33,7 @@ def _deployment():
         cache=None,
         pool_updates=(),
         publications=(),
+        image=Mock(),
         fields={(rank, name): Mock() for name in ("partial0", "partial1") for rank in range(8)},
     )
     deployment.original = deployment._signature()

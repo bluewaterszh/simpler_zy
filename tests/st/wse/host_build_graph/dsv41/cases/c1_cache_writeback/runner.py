@@ -12,6 +12,7 @@
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -22,6 +23,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.c2_cache_writeback.verification i
 from tests.st.wse.host_build_graph.dsv41.cases.common.measurement import collect
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.common.compressor_writeback.kernels.orchestration import deploy
+from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 
 from . import application
 
@@ -31,6 +33,21 @@ def compare(actual, expected, *, exact=False):
     assert actual.shape == expected.shape, (actual.shape, expected.shape)
     assert actual.dtype == expected.dtype, (actual.dtype, expected.dtype)
     np.testing.assert_array_equal(actual, expected)
+
+
+def _check_static(worker, plan):
+    """The completed plan must protect the actual fields it will reuse on replay."""
+    compressor = plan.compressor
+    stable = ("header", "wk", "gamma", "rotation", "table0", "peers0", "x0")
+    if compressor.batches == 2:
+        stable += ("peers1", "x1")
+    with patch.object(worker, "copy_to", side_effect=AssertionError("stale C1 upload reached the device")):
+        for name in stable:
+            endpoint = compressor.fields[compressor.roots[0], name]
+            for offset in (0, endpoint.nbytes - 1):
+                with pytest.raises(ValueError, match="overlaps retained"):
+                    upload(worker, endpoint.address + offset, b"\x00")
+    plan.validate()
 
 
 def _collect(worker, binding):
@@ -104,6 +121,8 @@ def run_case(case, work, *, profile=None, pto_isa_root=None, chip_level=0, devic
                 evidence.extend(records(plan, scope, application.CACHE_OWNERS, application.PROBE_OWNER))
                 for key in plan.keys:
                     assert key.owner == 3 and key.members == application.golden.K_MEMBERS
+                if plan.compressor is not None:
+                    _check_static(worker, plan)
                 actual = {name: _collect(worker, binding) for name, binding in outputs.items()}
                 plan.batch.close()
                 return actual

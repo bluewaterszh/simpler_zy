@@ -131,8 +131,7 @@ class Binding:
     def validate(self):
         if self._signature() != self.original:
             raise ValueError("C1 changed its prepared placement, inputs or outputs")
-        if self.image is not None:
-            self.image.require(self.worker, 0)
+        self.image.require(self.worker, 0)
         for publication in self.publications:
             publication.require(self.worker)
             if not publication.completion.finalized:
@@ -318,9 +317,8 @@ def prepare(
     )
     operands, static = _bind(result, sources, queries, weight, gamma, rotation, slots, targets)
     result.arguments = _arguments(result, operands, targets, group_id)
-    if arena_offset is not None:
-        result.image = storage.Image(worker, static, batch=batch)
-        storage.activate_batch(batch, (result.image,))
+    result.image = storage.Image(worker, static, batch=batch)
+    storage.activate_batch(batch, (result.image,))
     result.original = result._signature()
     result.validate()
     return result
