@@ -152,13 +152,7 @@ def resident_outputs(binding, completion=None):
 
 
 def launch(worker, program, binding, config=None, *, group_id):
-    from simpler.task_interface import CallConfig  # noqa: PLC0415
+    from ...common.host_binding import launch_grouped  # noqa: PLC0415
 
-    handle = worker.register(program)
     calls = arguments(binding, group_id=group_id)
-    config = CallConfig() if config is None else config
-
-    def root(orch, _args, _config):
-        orch.submit_next_level_group(handle, calls, config, workers=[0, 1, 2, 3])
-
-    return binding["batch"].launch(worker, root), (handle,)
+    return launch_grouped(worker, binding["batch"], lambda: worker.register(program), calls, config)

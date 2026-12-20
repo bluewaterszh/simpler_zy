@@ -178,16 +178,10 @@ def arguments(binding, child, *, group_ids):
 
 def launch(worker, program, binding, *, group_ids, config=None):
     """Submit four concurrently admitted native FFN calls in one root invocation."""
-    from simpler.task_interface import CallConfig  # noqa: PLC0415
+    from ...common.host_binding import launch_grouped  # noqa: PLC0415
 
-    handles = program.register(worker)
     calls = [arguments(binding, child, group_ids=group_ids) for child in range(4)]
-    config = CallConfig() if config is None else config
-
-    def root(orch, _args, _config):
-        orch.submit_next_level_group(handles, calls, config, workers=list(range(4)))
-
-    return binding["batch"].launch(worker, root), (handles,)
+    return launch_grouped(worker, binding["batch"], lambda: program.register(worker), calls, config)
 
 
 def _root_outputs(worker, binding):

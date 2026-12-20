@@ -161,16 +161,10 @@ def output_bindings(worker, binding):
 
 def launch(worker, program, binding, *, group_id, config=None):
     """Submit the four native Device calls once; the caller owns the outer wait."""
-    from simpler.task_interface import CallConfig  # noqa: PLC0415
+    from ...common.host_binding import launch_grouped  # noqa: PLC0415
 
-    handle = program.register(worker)
     calls = [arguments(binding, child, group_id=group_id) for child in range(4)]
-    config = CallConfig() if config is None else config
-
-    def root(orch, _args, _config):
-        orch.submit_next_level_group(handle, calls, config, workers=list(range(4)))
-
-    return binding["batch"].launch(worker, root), (handle,)
+    return launch_grouped(worker, binding["batch"], lambda: program.register(worker), calls, config)
 
 
 def resident_outputs(binding, completion=None):

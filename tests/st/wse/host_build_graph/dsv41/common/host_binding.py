@@ -67,6 +67,38 @@ def registering(worker, *, owned=None):
         raise
 
 
+def launch_grouped(worker, batch, register, calls, config=None):
+    """Pass the registration to the caller only after a grouped launch returns its handle."""
+    from simpler.task_interface import CallConfig  # noqa: PLC0415
+
+    if batch.worker is not worker:
+        raise ValueError("SRAM binding belongs to another Worker")
+    storage.preflight(worker, ())
+    config = CallConfig() if config is None else config
+    handle = register()
+    entered = False
+
+    def root(orch, _args, _config):
+        nonlocal entered
+        entered = True
+        orch.submit_next_level_group(handle, calls, config, workers=[0, 1, 2, 3])
+
+    try:
+        run = batch.launch(worker, root)
+    except BaseException as error:
+        # A busy batch can still own an earlier Run. Only this graph can use the new token.
+        try:
+            if entered:
+                batch.close()
+        except BaseException as cleanup_error:
+            storage.quarantine(worker)
+            storage.unresolved_registration(worker, handle, cleanup_error)
+        else:
+            retire_registrations(worker, (handle,), cause=error)
+        raise
+    return run, (handle,)
+
+
 def core_words(count):
     return (count + CORES_PER_WORD - 1) // CORES_PER_WORD
 
