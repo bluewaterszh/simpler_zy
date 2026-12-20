@@ -25,7 +25,7 @@ from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
 from .....common.topology import COLUMNS, CORES, RETICLES, ROWS
 from . import layout as L
-from .qa_norm_input import validate_source
+from .qa_norm_input import validate_source, wait_for_source
 
 __all__ = ["make_inputs", "core_count", "prepare", "GUARD", "NATIVE_FIELDS", "pack_initial_states"]
 
@@ -671,6 +671,7 @@ def _packet_jobs(inputs, memories, devices, placement):
     qr = None
     available = {}
     if producer is not None:
+        wait_for_source(producer)
         qr = validate_source(memories, producer, 1, members=range(count), device_ids=devices)
         for shard in qr["shards"]:
             e = shard["payload"]

@@ -13,7 +13,6 @@ from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CoreCallable
-from simpler.worker import RunHandle
 from simpler.wse import SramBinding
 
 from simpler_setup.kernel_compiler import KernelCompiler
@@ -21,7 +20,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 from ...common import indexer_exchange, indexer_runtime
 from ..qa_norm import program as qa_norm
 from .kernels.orchestration import deploy
-from .kernels.orchestration.qa_norm_input import pending_source
+from .kernels.orchestration.qa_norm_input import pending_source, wait_for_source
 
 __all__ = ["prepare", "build"]
 
@@ -74,8 +73,8 @@ def prepare(
     token_count=8,
 ):
     source = inputs.get("qr_source")
-    if source is not None and isinstance(source.get("ready_after_task"), RunHandle):
-        source["ready_after_task"].wait()
+    if source is not None:
+        wait_for_source(source)
     devices = tuple(device_ids)
     with SramBinding(worker) as batch:
         qa = None

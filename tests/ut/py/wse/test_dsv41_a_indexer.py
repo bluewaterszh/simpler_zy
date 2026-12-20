@@ -30,6 +30,8 @@ from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as s
 from tests.st.wse.host_build_graph.dsv41.common import indexer_exchange, indexer_runtime
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration import deploy as key
+from tests.st.wse.host_build_graph.dsv41.operators.q import program as query
+from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration import qa_norm_input
 from tests.st.wse.host_build_graph.dsv41.operators.weights.kernels.orchestration import deploy as weights
 
 DEVICES = (3, 1, 0, 2)
@@ -47,6 +49,21 @@ def _document(stages) -> _Graph:
         tasks=[dict(task_id=str(400 + i), kernel_ids=[s.kernel], block_num=len(s.sites)) for i, s in enumerate(stages)],
         edges=[dict(pred="400", succ="402", source="explicit"), dict(pred="401", succ="402", source="explicit")],
     )
+
+
+def test_external_qr_completion_precedes_sram_acquisition():
+    ready = Mock(spec=RunHandle)
+    source = dict(ready_after_task=ready, shape=[1, 1280], scale_shape=[1, 40], shards=[])
+    ready.wait.side_effect = RuntimeError("producer failed")
+    with pytest.raises(RuntimeError, match="producer failed"):
+        query.prepare(None, dict(qr_source=source))
+    ready.wait.assert_called_once_with()
+
+    ready.wait.reset_mock(side_effect=True)
+    qa_norm_input.wait_for_source(source)
+    with pytest.raises(ValueError, match="ten shards"):
+        qa_norm_input.validate_source((), source, 1, members=range(10))
+    ready.wait.assert_called_once_with()
 
 
 def test_indexer_dependencies():

@@ -16,6 +16,15 @@ from .....common.tensor_transfer import Endpoint
 from ....qa_norm.kernels.orchestration.layout import FIELDS
 
 
+def wait_for_source(source):
+    """Complete an external QR Run before planning its reader on the same Worker."""
+    if not isinstance(source, dict):
+        raise ValueError("Q requires an explicit QR source")
+    ready = source.get("ready_after_task")
+    if isinstance(ready, RunHandle):
+        ready.wait()
+
+
 def validate_source(memories, source, query_count, *, members, device_ids=(0, 1, 2, 3)):  # noqa: PLR0912
     if not isinstance(source, dict):
         raise ValueError("Q requires an explicit QR source")
@@ -33,8 +42,6 @@ def validate_source(memories, source, query_count, *, members, device_ids=(0, 1,
     ready = source.get("ready_after_task")
     if not (isinstance(ready, (TaskHandle, RunHandle)) or type(ready) is int and ready >= 0):
         raise ValueError("QR producer needs a real completion or a declared stage with launch dependencies")
-    if isinstance(ready, RunHandle):
-        ready.wait()
     devices = tuple(device_ids)
     members = set(members)
     shards = {}

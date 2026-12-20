@@ -13,7 +13,10 @@ The selected child indexes the caller's actual Device list.
 
 Each token has 1,280 prequantized E4M3 codes and 40 E8M0 scales in
 the full-size case. The resident QR producer exports ten 128 B code
-and 4 B scale slices per token. Host arithmetic inputs are placed directly
+and 4 B scale slices per token. A standalone Q reader waits once for an
+external QR Run before acquiring its SRAM batch. The in-graph QA and
+fixture producers use their native dependencies instead.
+Host arithmetic inputs are placed directly
 in the projected input panel.
 Resident inputs and the route fixtures use the same bounded SRAM exchange.
 An active receiver holds an ordered table of source and destination
