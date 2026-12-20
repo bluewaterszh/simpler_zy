@@ -95,7 +95,7 @@ class NativeBindings:
         writers = frozenset(writer_children)
         if self._homes or any(self.external) or len(homes) != len(self.devices):
             raise ValueError("one native home per Device must precede retained payloads")
-        if not writers or any(type(child) is not int or child not in range(len(homes)) for child in writers):
+        if any(type(child) is not int or child not in range(len(homes)) for child in writers):
             raise ValueError("invalid native home writers")
         for child, (memory, tensor) in enumerate(zip(self.memories, homes, strict=True)):
             home = memory.get_base_addr(memory="global")
@@ -237,11 +237,23 @@ class NativeBindings:
             nested={name: inner._layout() for name, inner in self._nested.items()},
         )
 
-    def seal(self, batch, *, dependencies=()):
+    def seal(self, batch, *, dependencies=(), reader_children=None):
         """Freeze each real writer, peer and home descriptor together with its manifest."""
         self._planning(batch)
-        if self._written != self._writers or len(self._read) != len(self.devices) or not self._homes:
-            raise ValueError("native root does not cover its actual home readers and writers")
+        if any(self.external):
+            raise ValueError("sealed native operands require SRAM or the declared home")
+        if self._homes:
+            domain = range(len(self.devices))
+            readers = set(domain if reader_children is None else reader_children)
+            if (
+                any(type(c) is not int or c not in domain for c in readers)
+                or not (readers or self._writers)
+                or self._written != self._writers
+                or self._read != readers
+            ):
+                raise ValueError("native root does not cover its actual home readers and writers")
+        elif reader_children is not None:
+            raise ValueError("reader children require a declared home")
         self._check_plans()
         rows = []
         for child, windows in enumerate(self.windows):
@@ -259,7 +271,7 @@ class NativeBindings:
                         raise ValueError("native peer payload must be read-only")
             rows.append(tuple(windows[i] for i in order))
         self.windows = tuple(rows)
-        tasks = tuple(self._pack())
+        tasks = tuple(self._pack(sealed=True))
         dependencies = tuple(dependencies)
         for args in tasks:
             if dependencies:
@@ -307,12 +319,12 @@ class NativeBindings:
             raise ValueError("native home arguments require a sealed binding")
         return self._tasks if self._tasks is not None else self._pack()
 
-    def _pack(self):
+    def _pack(self, *, sealed=False):
         result = []
         for child, windows in enumerate(self.windows):
             args = TaskArgs()
             for index, window in enumerate(windows):
-                reader = self._homes and index >= self._cores
+                reader = sealed and index >= self._cores
                 args.add_tensor(self._window_tensor(window), TensorArgType.INPUT if reader else TensorArgType.INOUT)
             if self._homes:
                 direction = TensorArgType.INOUT if child in self._writers else TensorArgType.INPUT
@@ -328,8 +340,11 @@ class NativeBindings:
         count = len(self.windows[0]) + max(map(len, self.external), default=0) + bool(self._homes)
         if count > 256:
             raise ValueError("native root-window and retained metadata ABI exceeds 256 tensors")
-        if self._homes:
-            return [D.INOUT] * self._cores + [D.IN] * (count - self._cores - 1) + [D.INOUT]
+        if self._homes or self._tasks is not None:
+            directions = [D.INOUT] * self._cores + [D.IN] * (len(self.windows[0]) - self._cores)
+            if self._homes:
+                directions.append(D.INOUT if self._writers else D.IN)
+            return directions
         return [D.INOUT] * count
 
     def generate(self, build_dir, namespace="native_bindings"):
