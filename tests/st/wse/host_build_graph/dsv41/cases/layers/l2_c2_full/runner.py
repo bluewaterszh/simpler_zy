@@ -43,7 +43,7 @@ from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import (
 from ...common import measurement, scan_attention
 from ...common.golden.numerics import bf16
 from ...common.layer_outputs import deploy_checked
-from ...common.native_validation import verify_full_scan
+from ...common.native_validation import read, verify_full_scan
 from ...common.task_barrier import check_layer
 from ...engram.runner import verify_handoff
 from . import application, golden, observations, ownership
@@ -170,15 +170,22 @@ def _reject_invalid(program, worker, inputs, built, devices, events):
     return events[old:]
 
 
-def _terminal_bytes(worker, binding, expected):
+def _terminal_payloads(worker, binding, expected):
+    """Read each owner once at this fence, before a replay can replace its output."""
+    raw = {}
     actual = {}
     for name, spec in fields(binding, expected).items():
+        rows = []
         for owner, ep in zip(spec["owners"], spec["endpoints"], strict=True):
             key = name, owner
-            assert key not in actual
-            actual[key] = scan_attention.read(worker, ep, "u1", (ep.nbytes,)).tobytes()
-    assert len(actual) == 350 and sum(map(len, actual.values())) == 12_040_204
-    return actual
+            assert key not in raw
+            captured = []
+            rows.append(read(worker, ep, spec["storage_dtype"], expected[name].shape[1:], capture=captured))
+            (raw[key],) = captured
+        actual[name] = np.stack(rows)
+    assert len(raw) == 350 and sum(map(len, raw.values())) == 12_040_204
+    assert actual.keys() == expected.keys()
+    return raw, actual
 
 
 @dataclass(frozen=True)
@@ -214,7 +221,7 @@ def _measure(program, worker, work, *, trial, inputs, built, devices, expected):
         if exercise:
             observed["failed_prefix"] = _reject_invalid(program, worker, inputs, built, devices, events)
 
-        # Engram and explicit Combine have their own external invocations.
+        # This scope measures the default L2 graph. L14 and publishing L2 have separate budgets.
         single_layer = inputs.options["layer"] == 2 and not getattr(inputs, "publish_layer_output", False)
         scope = observations.LayerScope(worker, events) if single_layer else None
         targets = set() if x_inputs is not None else None
@@ -258,7 +265,10 @@ def _measure(program, worker, work, *, trial, inputs, built, devices, expected):
                 return
             with patch.object(worker, "copy_from", download):
                 first = _payloads(worker, prepared)
-                terminals = _terminal_bytes(worker, binding, expected)
+                terminals, actual = _terminal_payloads(worker, binding, expected)
+                observed["initial_checks"] = golden.check(actual, expected)
+                assert len(observed["initial_checks"]) == 118
+                _strict({"initial": {"checks": observed["initial_checks"]}})
                 _exercise_writers(binding, prepared, scope)
             main = binding.stages["main_cache"]
             start = len(events)
@@ -299,7 +309,8 @@ def _measure(program, worker, work, *, trial, inputs, built, devices, expected):
                 x_inputs.observe("replay", binding, prepared, inputs, events, start)
             with patch.object(worker, "copy_from", download):
                 assert first == _payloads(worker, prepared)
-                assert terminals == _terminal_bytes(worker, binding, expected)
+                replayed, _ = _terminal_payloads(worker, binding, expected)
+                assert terminals == replayed
             observed["replay_storage"] = dict(owners=len(terminals), nbytes=sum(map(len, terminals.values())))
             with pytest.raises(ValueError, match="last completed"):
                 prepared.producer.ownership.authorize_replay(previous)

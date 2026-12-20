@@ -82,6 +82,7 @@ def run_case(
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
         binding = None
+        first_output = {}
 
         def run(inputs):
             nonlocal binding
@@ -132,7 +133,11 @@ def run_case(
                 assert struct.unpack("<QQQIIII", directory) == (src.address.base, 0, 81920, device, core, 1, 0)
                 assert device == device_ids[child]
                 values[width].append(read(worker, binding.fields[rank, "partial"], "bf16", (8, width)))
-            return {f"partial_{width}": np.stack(rows) for width, rows in values.items()}
+            actual = {f"partial_{width}": np.stack(rows) for width, rows in values.items()}
+            for key, array in actual.items():
+                raw = array.tobytes()
+                assert raw == first_output.setdefault(key, raw), key
+            return actual
 
         with measurement.collect(work, edge=True) as events:
             application.example(case, run, compare, repetitions=repetitions)

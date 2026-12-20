@@ -166,7 +166,14 @@ def _check_branches(trace):
                 assert q not in ancestors[kv] and kv not in ancestors[q], (path, q, kv)
 
 
-def _run(worker, handle, binding, tmp_path, device_ids, qa_cores, kv_cores, chip_level, *, repetitions):
+def _score(path, actual, reference):
+    results = golden.check(actual, reference)
+    (path / "precision.json").write_text(json.dumps(results, indent=2) + "\n")
+    errors = {name: result for name, result in results.items() if not result["passed"]}
+    assert results and not errors, errors
+
+
+def _run(worker, handle, binding, tmp_path, device_ids, qa_cores, kv_cores, chip_level, *, repetitions, first=None):
     outputs = _output_endpoints(worker, binding)
     _check_placement(worker, binding, outputs, device_ids, qa_cores, kv_cores)
     for child, row in enumerate(qa_cores):
@@ -216,6 +223,8 @@ def _run(worker, handle, binding, tmp_path, device_ids, qa_cores, kv_cores, chip
             name: {rank: read(worker, endpoint, dtype, shape) for rank, endpoint in outputs[name].items()}
             for name, (_, shape, dtype) in golden.OUTPUTS.items()
         }
+        if iteration == 0 and first is not None:
+            _score(trace, actual, first)
         if previous is not None:
             for name, owners in actual.items():
                 assert owners.keys() == previous[name].keys()
@@ -257,7 +266,18 @@ def test_mla_prolog(request, case, tmp_path, native_profile, st_platform, st_dev
             binding = application.deploy(worker, inputs, device_ids=device_ids, **placement)
             built = application.build_spec(binding, st_platform, build_dir=tmp_path / "build")
             handle = program.register(worker, built)
-            actual = _run(worker, handle, binding, tmp_path, device_ids, qa_cores, kv_cores, chip_level, repetitions=2)
+            actual = _run(
+                worker,
+                handle,
+                binding,
+                tmp_path,
+                device_ids,
+                qa_cores,
+                kv_cores,
+                chip_level,
+                repetitions=2,
+                first=golden.reference(inputs),
+            )
             views.update(actual)
             return views
 
@@ -343,6 +363,7 @@ def test_changed_input_rebind(request, tmp_path, native_profile, st_platform, st
             compiled = application.build_spec(binding, st_platform, build_dir=tmp_path / "build")
             handle = program.register(worker, compiled)
             first = execute(worker, binding, handle, initial)
+        _score(initial, first, golden.reference(original))
         uploaded = check_upload(initial)
         rebound, rebound_upload = run_changed(worker, handle, tmp_path / "rebound", layout)
         for name in ("norm", "qa", "query", "kv_sum", "window"):
@@ -362,6 +383,6 @@ def test_changed_input_rebind(request, tmp_path, native_profile, st_platform, st
         assert owners.keys() == fresh[name].keys()
         for rank, value in owners.items():
             assert value.tobytes() == fresh[name][rank].tobytes(), (name, rank)
-    results = golden.check(rebound, golden.reference(changed))
-    errors = {name: result for name, result in results.items() if not result["passed"]}
-    assert results and not errors, errors
+    expected = golden.reference(changed)
+    _score(tmp_path / "rebound", rebound, expected)
+    _score(tmp_path / "fresh", fresh, expected)
