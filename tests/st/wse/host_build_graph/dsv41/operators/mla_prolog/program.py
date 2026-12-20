@@ -25,13 +25,15 @@ from .kernels.orchestration import deploy as deployment
 from .kernels.orchestration.deploy import norm_source, output_bindings, qr_source
 
 
-def prepare(worker, inputs, *, batch=None, **kwargs):
+def prepare(worker, inputs, *, batch=None, pending_x=False, **kwargs):
     inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
     operands, gamma = inputs["front"]
     front = dict(zip(hc_qa.deployment.OPERANDS, operands, strict=True))
     front.update(inputs.get("resident") or {})
-    front = hc_qa.encode_inputs(front)
+    if pending_x and batch is None:
+        raise ValueError("pending HC residual requires a layer batch")
     _, deps = hc_qa.bind_resident_inputs(front)
+    front = hc_qa.encode_inputs(front, pending_x=pending_x)
     options = inputs["options"]
     q, kv, rotation = window_qkv.capture_projection_inputs(options)
     qkv = window_qkv.encode_inputs(dict(q, **kv, rotation=rotation))
@@ -40,6 +42,7 @@ def prepare(worker, inputs, *, batch=None, **kwargs):
     cache["gamma"] = window_cache.cache_gamma(options).reshape(512)
     fields = dict(
         hc=front,
+        pending_x=pending_x,
         qa_gamma=encode_bf16(gamma),
         qkv=qkv,
         cache=cache,

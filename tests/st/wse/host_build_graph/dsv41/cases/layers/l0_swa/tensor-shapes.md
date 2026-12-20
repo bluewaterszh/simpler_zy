@@ -41,7 +41,10 @@ profiles, captures and evidence only to its externally supplied work directory.
 ## L1 `with_engram`
 
 The `with_engram` case selects L1. [Engram](../../engram/tensor-shapes.md)
-uses the 80 dense HC owners. The BF16 `engram_y` view has shape
+runs K104 on the same 80 dense HC owners as K201. Its 4 Tasks and
+80 Blocks are part of the layer's only Run. All four Devices have an
+explicit K104 to K201 dependency. Each K104 Block writes the actual HC
+residual slot in the enclosing layer batch. The BF16 `engram_y` view has shape
 `[80,8,256]`. HC QA receives the Engram output and HC FFN reuses the local
 residual in the HC frame. The original floating check applies per owner with atol 0.002,
 rtol 0.016 and max_nrms 0.008. The original `l0_swa` case has no Engram

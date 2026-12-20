@@ -130,6 +130,7 @@ def prepare(
         rms_epsilon=rms_epsilon,
         cores=qa_cores,
         group_id=group_ids[0],
+        pending_x=inputs["pending_x"],
     )
     hc["dependencies"] = tuple(inputs.get("dependencies", ()))
     qa = qa_norm.prepare(

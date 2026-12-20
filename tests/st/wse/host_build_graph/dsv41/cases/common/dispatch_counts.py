@@ -17,10 +17,10 @@ from pathlib import Path
 
 # A primary role is not a claim that a kernel performs no other work.
 # Inspect mixed kernels for embedded preparation separately from their graph role.
-COMPUTE = {1, 14, 17, 18, 20, 26, 61, 101, 130, 131, 132, 134, 136, 137, 138, 201, 234, 238, 244}
+COMPUTE = {1, 14, 17, 18, 20, 26, 60, 61, 101, 104, 130, 131, 132, 134, 136, 137, 138, 201, 234, 238, 244}
 ROLES = {
     **dict.fromkeys(COMPUTE, "compute"),
-    **dict.fromkeys((216, 221, 226, 229), "communication"),
+    **dict.fromkeys((62, 216, 221, 226, 229), "communication"),
     218: "copy",
     219: "directory",
     232: "bind",

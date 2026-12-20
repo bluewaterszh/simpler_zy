@@ -68,23 +68,6 @@ def _stage(path, expected, *, terminal=False):
     return path.name, _bounds([pair for group in groups.values() for pair in group])
 
 
-def check_compressor(path, entry, devices, placement, *, batches, collect):
-    if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
-        return
-    expected = {(devices[child], core, pe) for child, core in placement for pe in range(4)}
-    groups = _groups(path, entry=entry)
-    runs = defaultdict(list)
-    # The L3 ring allocates monotonic slots within each run. Execution order
-    # comes from the paired kernel events, independent of slot allocation.
-    for (run, slot), group in sorted(groups.items()):
-        assert _covers(group, expected) and len(group) == len(expected), (run, slot)
-        runs[run].append(((run, slot), _bounds(group)))
-    assert len(runs) == batches
-    for phases in runs.values():
-        assert len(phases) == (4 if collect else 3)
-    _ordered([stage for phases in runs.values() for stage in phases])
-
-
 def _sequence(path, devices, phases):
     """Match ordered full cohorts while allowing parallel publication batches between them."""
     groups = _groups(path)
@@ -113,27 +96,6 @@ def check_projection(path, devices, *, binding, entry):
     return inspect_projection(path, devices, binding, entry)
 
 
-def _key(path, devices, compressed):
-    phases = [("latent delivery", _members(devices, range(30)))] if compressed else []
-    phases.append(("K pipeline", _members(devices[:1], range(8))))
-    return _sequence(path, devices, phases)
-
-
-def check_cache_writeback(path, devices, batches, *, compressed, scan=False):
-    if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
-        return
-    stages = []
-    if compressed:
-        stages.append(_stage(path / "compressor", _members(devices, range(20))))
-    for batch in range(batches):
-        root = path / f"batch_{batch}"
-        stages.append(_key(root / "prepare", devices, compressed))
-        stages.append(_stage(root / "read_latest", _members(devices, range(30))))
-    if scan:
-        stages.append(check_projection(path / "scan", devices, scan=True, retrieve=True))
-    _ordered(stages)
-
-
 def _layer_orders(binding, child):
     stages = binding.stages
     front = stages["front"]
@@ -143,6 +105,7 @@ def _layer_orders(binding, child):
     full = tuple(range(30))
     post = binding.scan_producer.index.scan_inputs["scan_q"]
     orders = {
+        **({104: dense} if "engram" in binding.bindings.records else {}),
         201: dense,
         229: dense + kv,
         18: kv,
@@ -190,6 +153,7 @@ def _layer_groups(binding, orders):
     exchange = 2 * bool(binding.stages["wo_projection"]["exchange"])
     keep = int(binding.stages["ffn"]["keep_down_shards"])
     for kernel, group, count in (
+        *(((104, 3, 4),) if "engram" in binding.bindings.records else ()),
         (201, 3, 3 + extra),
         (229, 4, 2),
         (18, 7, 3),
@@ -235,7 +199,7 @@ def _layer(binding, path):
         orders[device] = _layer_orders(binding, child)
         assert_front_branch_independence(folder / "deps.json")
         tasks[device] = assert_layer_graph(
-            json.loads((folder / "deps.json").read_bytes()), child, len(orders[device]["post"])
+            json.loads((folder / "deps.json").read_bytes()), child, len(orders[device]["post"]), orders=orders[device]
         )
         assert orders[device].keys() == tasks[device].keys()
         lookup.update({(device, task): role for role, task in tasks[device].items()})
@@ -244,7 +208,7 @@ def _layer(binding, path):
         d = begin["device_id"]
         assert begin["group_size"] == 4 and begin["group_index"] == devices.index(d)
         actual[d, str(begin["task_id"])].append((begin, end))
-    assert len(actual) == 85 and set(actual) == set(lookup)
+    assert len(actual) == 85 + 4 * int("engram" in binding.bindings.records) and set(actual) == set(lookup)
     for (d, task), events in actual.items():
         role = lookup[d, task]
         order = orders[d][role]

@@ -54,13 +54,19 @@ def _sources(batch, inputs, devices):
     return sources
 
 
-def prepare(batch, inputs, *, device_ids, cores, rms_epsilon, group_id):
-    devices = tuple(device_ids)
-    rows = core_lists(cores, 20)
+def _group(cores, rms_epsilon, group_id, inputs, pending_x):
+    if pending_x and inputs["x"] is not None:
+        raise ValueError("pending HC residual cannot also name a source")
     if not np.isfinite(rms_epsilon) or rms_epsilon <= 0:
         raise ValueError("HC RMS epsilon must be finite and positive")
     if type(group_id) is not int or group_id not in range(8):
         raise ValueError("invalid HC Group")
+    return core_lists(cores, 20)
+
+
+def prepare(batch, inputs, *, device_ids, cores, rms_epsilon, group_id, pending_x=False):
+    devices = tuple(device_ids)
+    rows = _group(cores, rms_epsilon, group_id, inputs, pending_x)
     memories = require_die(batch.worker, devices)
     sources = _sources(batch, inputs, devices)
     frames, cleanup = allocate_frames(batch, memories, rows, ARENA_BYTES + 3200)
@@ -84,6 +90,10 @@ def prepare(batch, inputs, *, device_ids, cores, rms_epsilon, group_id):
         fields = []
         for name in OPERANDS:
             target = view(*FIELDS[name])
+            if pending_x and name == "x":
+                batch.runtime_write(target)
+                fields.append(target.tensor)
+                continue
             if name in sources:
                 batch.runtime_write(target)
                 fields.append(sources[name][rank].tensor)

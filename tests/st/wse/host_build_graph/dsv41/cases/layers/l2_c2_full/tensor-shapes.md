@@ -161,8 +161,7 @@ Every success must belong to one identified action in order.
   original window identities, offsets and eight physical destinations.
 - `replay` includes a wait on the previous handle and a wait on its own Run.
   The replay issues no uploads. The test counts the unrelated resident
-  control and the successor separately. Engram and explicit Combine keep
-  their own invocation boundaries.
+  control and the successor separately. K104 executes inside L14.
 
 The inventory distinguishes prior allocations, their retirement and each
 new allocation made during the public call. All 120 sites have a separate
@@ -213,7 +212,10 @@ only. The original measurement files still describe the entire layer.
 ## L14 `with_engram`
 
 The `with_engram` case selects L14. [Engram](../../engram/tensor-shapes.md)
-uses the 80 dense HC owners. The BF16 `engram_y` view has shape
+runs K104 on the same 80 dense HC owners as K201. Its 4 Tasks and
+80 Blocks are part of the layer's only Run. All four Devices have an
+explicit K104 to K201 dependency. Each K104 Block writes the actual HC
+residual slot in the enclosing layer batch. The BF16 `engram_y` view has shape
 `[80,8,256]`. HC QA and HC FFN both consume the same local residual
 addresses. The original floating check applies per owner with atol 0.002,
 rtol 0.016 and max_nrms 0.008. The original `l2_c2_full` case has no Engram

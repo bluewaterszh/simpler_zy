@@ -28,7 +28,7 @@ GROUP_ID_SCALAR = 7 + 4 * CORE_LIST_WORDS
 SCALARS = GROUP_ID_SCALAR + 1
 
 
-def encode_inputs(inputs):
+def encode_inputs(inputs, *, pending_x=False):
     """Encode whole Host operands once, without selecting mathematical owners."""
 
     if isinstance(inputs, tuple):
@@ -37,6 +37,10 @@ def encode_inputs(inputs):
         raise ValueError("HC requires the original sharded input layout")
     encoded = {}
     for name in deployment.OPERANDS:
+        if pending_x and name == "x":
+            # The layer's incoming task is the only writer of the HC residual.
+            encoded[name] = None
+            continue
         value = inputs[name]
         if isinstance(value, Tensor) or (isinstance(value, dict) and name not in ("x", "pre_mix")):
             raise TypeError(f"HC Host encoding requires an array for {name}")

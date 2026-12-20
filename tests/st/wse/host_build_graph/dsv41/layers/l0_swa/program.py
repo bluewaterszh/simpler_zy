@@ -16,7 +16,7 @@ import numpy as np
 from simpler.task_interface import CallConfig
 
 from ...common.deployment import require_die
-from ...common.host_binding import preparation, resident_dependencies, validate
+from ...common.host_binding import preparation, validate
 from ...common.orchestration.native_arguments import NativeBindings
 from ...common.tensor_transfer import Endpoint
 from ...operators.engram import program as engram_program
@@ -87,7 +87,7 @@ class Binding:
 
 @dataclass(kw_only=True)
 class MixedBinding(Binding):
-    """External Engram, cache and Combine operations also use fixed GM and SRAM offsets."""
+    """External cache and Combine operations also use fixed GM and SRAM offsets."""
 
     next_global_offset: int
     stage_offsets: dict = field(default_factory=lambda: dict(OFFSETS))
@@ -155,7 +155,7 @@ def build_backbone(
     recipes_bf16=False,
     compensated_projection=False,
 ):
-    """Describe shared subgraphs and compile the independent Engram/Combine operations."""
+    """Describe the shared subgraphs and prepare the optional Combine program."""
     descriptor = build(
         platform,
         build_dir=build_dir,
@@ -165,10 +165,7 @@ def build_backbone(
         recipes_bf16=recipes_bf16,
         compensated_projection=compensated_projection,
     )
-    programs = {
-        "_layer": descriptor,
-        "engram": engram_program.build(platform, build_dir=Path(build_dir) / "engram", pto_isa_root=pto_isa_root),
-    }
+    programs = {"_layer": descriptor}
     if publish_layer_output:
         programs["combine"] = ffn_program.build_combine(
             platform, build_dir=Path(build_dir) / "combine", pto_isa_root=pto_isa_root
@@ -197,17 +194,29 @@ def prepare_input_window(
 ):
     if inputs["options"].get("input_layout", "sharded") != "sharded":
         raise ValueError("hc_qa supports only the sharded input layout on the 120-core runtime")
+    has_engram = inputs["options"].get("layer") in ENGRAM_LAYERS
+    active = has_engram and engram_program.active(inputs["engram"])
     front = mla_program.prepare(
         binding.worker,
         inputs,
         device_ids=binding.device_ids,
         batch=binding.batch,
+        pending_x=active,
         group_ids=group_ids,
         query_cores=query_cores,
         kv_cores=kv_cores,
         rms_epsilon=1e-20,
         window_rms_epsilon=window_rms_epsilon,
     )
+    if has_engram:
+        x = (inputs.get("resident") or {}).get("x", inputs["front"][0][0])
+        stage = engram_program.prepare_layer(
+            binding.batch, dict(inputs["engram"], x=x), front["hc"], group_id=group_ids[0]
+        )
+        binding.stages["engram"] = stage
+        binding.outputs["engram_y"] = stage.outputs["y"]
+        if active:
+            binding.bindings.add("engram", stage.arguments)
     binding.stages["front"] = front
     return front
 
@@ -370,6 +379,18 @@ def checked_children(children):
     return sorted(unique.items())
 
 
+def layer_children(built, bindings, header, children):
+    """Only compile and bind K104 when the selected layer executes Engram."""
+    active = "engram" in bindings.records
+    (header.parent / "layer_features.h").write_text(f"#pragma once\n#define DSV41_ENGRAM {int(active)}\n")
+    if active:
+        child = engram_program.build_core(
+            built.platform, build_dir=header.parent / "engram", pto_isa_root=built.pto_isa_root
+        )
+        children = [*children, (104, child)]
+    return checked_children(children)
+
+
 def _compile(built, bindings, *, front_headers=()):
     from simpler.task_interface import ChipCallable  # noqa: PLC0415
 
@@ -377,8 +398,8 @@ def _compile(built, bindings, *, front_headers=()):
 
     root = built.build_dir
     root.mkdir(parents=True, exist_ok=True)
-    children = checked_children(compile_children(built, include_front=bool(front_headers)))
     header = bindings.generate(root, namespace="l0_bindings")
+    children = layer_children(built, bindings, header, compile_children(built, include_front=bool(front_headers)))
     includes = [str(header.parent)]
     if front_headers:
         includes.extend(str(path.parent) for path in front_headers)
@@ -464,49 +485,6 @@ def _submit(binding, callable_, name=None):
     return complete(binding, run, registrations=(handle,))
 
 
-def _engram(binding, inputs):
-    options = inputs["options"]
-    if options.get("layer") not in ENGRAM_LAYERS:
-        return inputs
-    operands, qr_gamma = inputs["front"]
-    resident = dict(inputs.get("resident") or {})
-    x = resident.pop("x", operands[0])
-    pre_mix = resident.get("pre_mix", operands[1])
-    resident_dependencies(dict(x=x, pre_mix=pre_mix))
-    stage = engram_program.deploy(
-        binding.worker,
-        dict(inputs["engram"], x=x),
-        device_ids=binding.device_ids,
-        arena_offset=binding.offset("engram"),
-        global_offset=binding.next_global_offset,
-        live=[
-            (f"pre_mix[{rank}]", ep)
-            for rank, ep in enumerate(pre_mix["endpoints"] if isinstance(pre_mix, dict) else ())
-        ],
-    )
-    binding.stages["engram"] = stage
-    binding.next_global_offset = stage.next_global_offset
-    completion = stage.upstream
-    if stage.peers is not None:
-        built = (
-            binding.built["engram"]
-            if isinstance(binding.built, dict)
-            else engram_program.build(
-                binding.built.platform, build_dir=binding.build_dir / "engram", pto_isa_root=binding.pto_isa_root
-            )
-        )
-        handle = binding.worker.register(built)
-        binding.calls.keep(handle)
-        completion = complete(
-            binding,
-            stage.launch(handle, config=stage_config(binding, "engram"), calls=binding.calls),
-            registrations=(handle,),
-        )
-    residual = stage.resident_output(completion)
-    binding.outputs["engram_y"] = residual["endpoints"]
-    return dict(inputs, front=((residual, *operands[1:]), qr_gamma), resident=resident)
-
-
 def _validate_attention_residual(binding, inputs, outputs, attention_frames):
     if attention_frames is None:
         return
@@ -531,7 +509,7 @@ def _validate_attention_residual(binding, inputs, outputs, attention_frames):
 def input_window(binding, inputs, *, attention_frames=None, window_rms_epsilon=1e-20):
     inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
     descriptor = _descriptor(binding.built)
-    front = prepare_input_window(binding, _engram(binding, inputs), window_rms_epsilon=window_rms_epsilon)
+    front = prepare_input_window(binding, inputs, window_rms_epsilon=window_rms_epsilon)
     binding.batch = front["batch"]
     _validate_attention_residual(binding, inputs, front.outputs, attention_frames)
     callable_ = mla_program.build(
@@ -606,7 +584,7 @@ def deploy(
 ):
     descriptor = _descriptor(built)
     values = vars(inputs) if not isinstance(inputs, dict) else inputs
-    mixed = values["options"].get("layer") in ENGRAM_LAYERS or values.get("publish_layer_output", False)
+    mixed = values.get("publish_layer_output", False)
     binding = create_binding(
         worker,
         built=built,
@@ -618,7 +596,6 @@ def deploy(
         stage_offsets=stage_offsets,
         stage_placements=stage_placements,
     )
-    values = _engram(binding, values)
     _prepare_graph(binding, values)
     _submit(binding, compile(descriptor, binding.bindings, binding.stages))
     output_bindings(binding)

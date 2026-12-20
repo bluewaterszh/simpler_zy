@@ -10,6 +10,10 @@
  */
 #pragma once
 
+#include "layer_features.h"
+#if DSV41_ENGRAM
+#include "../../../../operators/engram/kernels/orchestration/deploy.h"
+#endif
 #include "../../../../operators/mla_prolog/kernels/orchestration/deploy.h"
 #include "../../../../operators/sparse_attn/kernels/orchestration/deploy.h"
 #include "output.h"
@@ -19,6 +23,11 @@
 namespace dsv41::l0_swa {
 inline orchestration::Tasks
 deploy(orchestration::Composition &graph, const ChipTaskArgs &args, const orchestration::Tasks &dependencies = {}) {
+    auto ready = dependencies;
+#if DSV41_ENGRAM
+    auto input = l0_bindings::engram(args);
+    ready = graph.call(input->value, engram::deploy, dependencies);
+#endif
     auto front_args = l0_bindings::front(args);
     auto hc = mla_prolog::bindings::hc(front_args->value);
     auto qa = mla_prolog::bindings::qa(front_args->value);
@@ -28,7 +37,7 @@ deploy(orchestration::Composition &graph, const ChipTaskArgs &args, const orches
     auto qr = mla_prolog::bindings::qr(front_args->value);
     auto query = mla_prolog::bindings::query(front_args->value);
     const auto front = mla_prolog::deploy(
-        graph, {hc->value, qa->value, qkv->value, cache->value, hidden->value, qr->value, query->value}, dependencies
+        graph, {hc->value, qa->value, qkv->value, cache->value, hidden->value, qr->value, query->value}, ready
     );
     auto attention_args = l0_bindings::swa(args);
     auto storage = sparse_attn::bindings::storage(attention_args->value);

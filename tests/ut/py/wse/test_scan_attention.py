@@ -913,6 +913,7 @@ def test_layer_invocation_checks_every_dispatch_without_barrier_capture(tmp_path
         device_ids=devices,
         calls=SimpleNamespace(completed=(previous, current) if replay else (current,)),
         scan_audit=dict(argument_hashes=arguments, scan_rows=rows(138), attention_rows=rows(134)),
+        bindings=SimpleNamespace(records={}),
         scan_producer=SimpleNamespace(index=SimpleNamespace(scan_inputs=dict(scan_q=sites))),
         stages=dict(
             front=dict(hc=dict(cores=rows(201)), qkv=dict(kv_cores=rows(18), query_cores=rows(17)), qr_cores=rows(226)),

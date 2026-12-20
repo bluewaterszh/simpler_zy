@@ -18,7 +18,7 @@ from .....operators.wo_projection import program as wo
 
 MIB = 1024 * 1024
 FRONT_GROUPS = (2, 4, 7)
-OFFSETS = dict(engram=20 * MIB, combine=28 * MIB)
+OFFSETS = dict(combine=28 * MIB)
 
 
 def index_projection(inputs):

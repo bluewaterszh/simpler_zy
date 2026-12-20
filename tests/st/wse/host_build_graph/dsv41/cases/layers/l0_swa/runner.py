@@ -12,7 +12,6 @@
 import json
 import os
 import shutil
-from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -133,7 +132,7 @@ def run_case(case, work, *, chip_level=0, stage_placements=None, device_ids=(0, 
         config.output_prefix = str(work / "capture")
         basic = inputs.options["layer"] == 0
         with (
-            measurement.collect(work) if basic else nullcontext(),
+            measurement.collect(work),
             patch.object(worker, "submit", wraps=worker.submit) as submissions,
             patch.object(
                 Orchestrator, "submit_next_level_group", autospec=True, side_effect=Orchestrator.submit_next_level_group
@@ -158,21 +157,23 @@ def run_case(case, work, *, chip_level=0, stage_placements=None, device_ids=(0, 
         counts.update(host_submissions=submissions.call_count, completion_waits=waits.call_count)
         assert counts["runs"] == len(binding.runs)
         assert counts["next_level"] == grouped.call_count + singles.call_count
-        if basic:
-            host = host_counts(work / "measurement.json")
-            assert host["host_submissions"] == submissions.call_count
-            assert host["completion_waits"] == waits.call_count
-            assert host["grouped"] == grouped.call_count == 1
-            assert host["singles"] == singles.call_count == 0
-            assert host["h2d_calls"] > 0 and host["h2d_bytes"] > 0
-            assert host["gm_h2d_bytes"] == host["gm_tensor_views"] == 0
-            assert not host["unmatched_addresses"]
-            cores = host["sram_per_core"]
-            assert set(cores) == {f"{device}/{core}" for device in device_ids for core in range(30)}
-            assert all(0 < core["high_water"] <= core["capacity"] for core in cores.values())
-            assert single_dispatch(counts, device_ids), counts
-            assert counts["copy"] == counts["directory"] == counts["bind"] == counts["unclassified"] == 0
-            assert (counts["tasks"], counts["blocks"]) == (64, 1360), counts
+        host = host_counts(work / "measurement.json")
+        assert host["host_submissions"] == submissions.call_count
+        assert host["completion_waits"] == waits.call_count
+        assert host["grouped"] == grouped.call_count == 1
+        assert host["singles"] == singles.call_count == 0
+        assert host["h2d_calls"] > 0 and host["h2d_bytes"] > 0
+        assert host["gm_h2d_bytes"] == host["gm_tensor_views"] == 0
+        assert not host["unmatched_addresses"]
+        cores = host["sram_per_core"]
+        assert set(cores) == {f"{device}/{core}" for device in device_ids for core in range(30)}
+        assert all(0 < core["high_water"] <= core["capacity"] for core in cores.values())
+        assert single_dispatch(counts, device_ids), counts
+        assert counts["copy"] == counts["directory"] == counts["bind"] == counts["unclassified"] == 0
+        active = int("engram" in binding.bindings.records)
+        assert (counts["tasks"], counts["blocks"]) == (64 + 4 * active, 1360 + 80 * active), counts
+        if active:
+            assert counts["by_kernel"]["104"] == dict(role="compute", tasks=4, blocks=80)
         specs = {
             name: dict(
                 owners=list(range(len(endpoints))),
@@ -223,7 +224,7 @@ def run_case(case, work, *, chip_level=0, stage_placements=None, device_ids=(0, 
         if isinstance(binding, program.MixedBinding):
             evidence["next_global_offset"] = binding.next_global_offset
         (work / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
-        check_graphs(work)
+        check_graphs(work, engram=bool(active))
         failures = {name: value for name, value in checks.items() if not value["passed"]}
         if failures:
             raise AssertionError(json.dumps(failures, indent=2))
@@ -237,10 +238,17 @@ def run_case(case, work, *, chip_level=0, stage_placements=None, device_ids=(0, 
         RuntimeBuilder._LIB_DIR = previous
 
 
-def check_graphs(work):
+def check_graphs(work, *, engram=False):
     graph_checks = {
         str(path.relative_to(work)): assert_front_branch_independence(path)
         for path in sorted((work / "capture").rglob("deps.json"))
     }
     assert len(graph_checks) == 4, "one actual dependency graph is required per Device"
+    for name in graph_checks:
+        doc = json.loads((work / name).read_bytes())
+        indexes = {kid: str(t["task_id"]) for t in doc["tasks"] for kid in t["kernel_ids"] if kid > 0}
+        assert (104 in indexes) == engram
+        if engram:
+            edges = [(str(edge["pred"]), str(edge["succ"])) for edge in doc["edges"] if edge["source"] == "explicit"]
+            assert edges.count((indexes[104], indexes[201])) == 1
     (work / "graph-checks.json").write_text(json.dumps(graph_checks, indent=2) + "\n")

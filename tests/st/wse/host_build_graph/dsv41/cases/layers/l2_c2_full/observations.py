@@ -588,7 +588,8 @@ def _root_fields(binding, roots):
     """Resolve concrete fields of the sealed layer and its nested MLA window list."""
     layer = binding.bindings.records
     front = binding.stages["front"]["bindings"].records
-    assert set(layer) == {
+    required = {"engram"} if "engram" in binding.stages and not binding.stages["engram"].all_masked else set()
+    assert set(layer) == required | {
         "front",
         "c2_compress",
         "k_project",

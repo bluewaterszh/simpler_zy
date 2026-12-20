@@ -29,12 +29,12 @@ from .. import index_project as index_qw
 from ..l0_swa.kernels.orchestration.deploy import index_projection, output_bindings
 from ..l0_swa.program import (
     _combine,
-    _engram,
     _validate_attention_residual,
     build_backbone,
     checked_children,
     compile_children,
     create_binding,
+    layer_children,
 )
 from ..retirement import deployment
 from .kernels.orchestration import cache_producers
@@ -76,6 +76,7 @@ def _compile(binding):
     descriptor = binding.built["_layer"]
     header = binding.bindings.generate(root, namespace="l2_bindings")
     front = mla_program.binding_header(binding.stages["front"], header.parent / "front_bindings")
+    children = layer_children(descriptor, binding.bindings, header, binding.built["children"])
     source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
     binary = KernelCompiler(descriptor.platform).compile_orchestration(
         "host_build_graph",
@@ -88,7 +89,7 @@ def _compile(binding):
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=binary,
-        children=binding.built["children"],
+        children=children,
     )
 
 
@@ -186,11 +187,10 @@ def _execute(binding, prepared, handle, *, config=None):
 def _prepare_and_run(binding, inputs, placement):
     worker = binding.worker
     sources = edge.reserve_sources(binding, inputs, require_die(worker, binding.device_ids))
-    body = _engram(binding, inputs)
     with SramBinding(worker) as batch:
         binding.batch = batch
         batch.callback(sources.release)
-        prepared = _prepare(binding, body, sources, placement)
+        prepared = _prepare(binding, inputs, sources, placement)
         binding.layer_program = _compile(binding)
         handle = worker.register(binding.layer_program)
         binding.calls.batch_registration(batch, handle)

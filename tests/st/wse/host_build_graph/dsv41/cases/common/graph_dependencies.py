@@ -154,13 +154,14 @@ def assert_scan_attention_graph(document):
     return by_kernel
 
 
-def _layer_plan(child, active):
+def _layer_plan(child, active, *, engram=False):
     """Submission order, Block counts and placement-independent direct predecessors."""
     assert type(child) is int and 0 <= child < 4
     assert type(active) is int and 0 < active <= 30
     index = 132 if child == 0 else 61
     plan = {
-        201: (20, ()),
+        **({104: (20, ())} if engram else {}),
+        201: (20, (104,) if engram else ()),
         229: (30, (201,)),
         18: (10, (229,)),
         20: (8, (18,)),
@@ -246,7 +247,7 @@ def assert_layer_graph(document, child, active, *, orders=None):
         "duplicate explicit layer dependency"
     )
     actual = {_task_id(task["task_id"]): task for task in document["tasks"]}
-    plan = _layer_plan(child, active)
+    plan = _layer_plan(child, active, engram=orders is not None and 104 in orders)
     ids = _layer_roles(actual, plan, explicit)
     dense = {ids[k] for k in (61, 132, 131, 226, "qb") if k in ids}
     _independent(graph, dense, {ids[18], ids[20]})

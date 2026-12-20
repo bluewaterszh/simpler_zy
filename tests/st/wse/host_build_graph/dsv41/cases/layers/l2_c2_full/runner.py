@@ -231,18 +231,9 @@ def _measure(program, worker, work, *, trial, inputs, built, devices, expected):
         def run(binding, prepared, handle):
             execute(binding, prepared, handle)
             begin = observed["begin"]
-            if inputs.options["layer"] == 14 and binding.stages["engram"].peers is not None:
-                # The HC resident input rechecks the completed Engram handle.
-                assert begin >= 2 and len(binding.runs) == 2
-                prior, completed, confirmed = events[begin - 2 : begin + 1]
-                assert [prior["op"], completed["op"], confirmed["op"]] == ["submit", "wait", "wait"]
-                assert prior["handle"] == completed["handle"] == confirmed["handle"] == id(binding.runs[0])
-                assert prior["worker"] == id(worker) and completed["finalized"] and confirmed["finalized"]
-                assert (
-                    completed["end_ns"] <= confirmed["start_ns"] <= confirmed["end_ns"] <= events[begin + 1]["start_ns"]
-                )
-                observed["engram_confirmation"] = confirmed
-                begin += 1
+            if inputs.options["layer"] == 14:
+                assert len(binding.runs) == 1
+                assert "engram" in binding.bindings.records
             observed["events"] = events[begin:]
             (submitted,) = [e for e in observed["events"] if e["op"] == "submit"]
             writes = events.runtime_writes[observed["runtime_begin"] :]

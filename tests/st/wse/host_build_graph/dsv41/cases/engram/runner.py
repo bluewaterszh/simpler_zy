@@ -22,6 +22,7 @@ from ...common.exchange.native import upload
 from ...common.fixed_global_regions import native_span
 from ...common.tensor_transfer import Endpoint
 from ...operators.engram import program
+from ...operators.engram.kernels.orchestration import deploy as stages
 from ...operators.engram.kernels.orchestration import layout as L
 from ..common.native_validation import read
 from . import application, golden
@@ -35,7 +36,9 @@ def check_owners(binding, device_ids, owners, placement=None):
             for endpoint in (arena, binding.residual[rank], binding.outputs["y"][rank]):
                 check_endpoint(binding.worker, endpoint, device_ids, child, core)
         assert (arena.child, arena.device_id, arena.core) == (child, device_ids[child], core)
-        assert binding.outputs["y"][rank].address.base == arena.address.base + (L.ARENA if binding.all_masked else L.Y)
+        assert binding.outputs["y"][rank].address.base == arena.address.base + (
+            0 if binding.all_masked else arena.nbytes
+        )
 
 
 def run_case(case, work, *, chip_level=0, device_ids, placement=None):
@@ -72,7 +75,7 @@ def run_case(case, work, *, chip_level=0, device_ids, placement=None):
                 completion.wait(timeout=600)
             check_owners(binding, device_ids, owners, placement)
             if placement is not None:
-                check_launches(config, entry, placement, [1, 20, 20, 20])
+                check_launches(config, entry, placement, [20], group_devices=device_ids, die_group=True)
             outputs = {}
             for name, endpoints in binding.outputs.items():
                 dtype = "bf16" if name in ("kv", "y", "low_amplitude_y") else "u1"
@@ -131,7 +134,9 @@ def run_case(case, work, *, chip_level=0, device_ids, placement=None):
 def verify_rejected_inputs_preserve_sram(worker, inputs, device_ids):
     base = worker.device_memory(worker_id=0).get_base_addr(coreid=0)
     sentinel = np.full(64, 0xA5, dtype=np.uint8)
-    regions = tuple(Endpoint(base + offset, sentinel.nbytes, 0, 0, device_ids[0]) for offset in (L.ARENA, L.WINDOWS))
+    count = np.unique(stages.prepare_lookup(inputs)[-1][:2]).size
+    offsets = (L.arena_bytes(0, False, count) + L.SHARD, L.lookup_base(0, False) + L.WINDOWS)
+    regions = tuple(Endpoint(base + offset, sentinel.nbytes, 0, 0, device_ids[0]) for offset in offsets)
     for region in regions:
         upload(worker, region.address, sentinel.tobytes())
 
@@ -166,7 +171,9 @@ def verify_handoff(worker, binding, inputs):
         assert stage.peers is None and stage.outputs["y"] is stage.residual
         return {"bypass": True}
     for rank, arena in enumerate(stage.arenas):
-        assert stage.outputs["y"][rank].address.base == arena.address.base + L.Y
+        y = stage.outputs["y"][rank]
+        assert (y.device_id, y.core) == (arena.device_id, arena.core)
+        assert y.nbytes == L.SHARD and y.address.base != arena.address.base
     return {"bypass": False}
 
 

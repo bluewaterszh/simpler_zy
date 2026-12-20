@@ -9,6 +9,10 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include "layer_features.h"
+#if DSV41_ENGRAM
+#include "../../../../operators/engram/kernels/orchestration/deploy.h"
+#endif
 #include "../../../../operators/mla_prolog/kernels/orchestration/deploy.h"
 #include "../../../l0_swa/kernels/orchestration/output_chain.h"
 #include "bindings.h"
@@ -41,7 +45,12 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     auto qr = mla_prolog::bindings::qr(front->value);
     auto query = mla_prolog::bindings::query(front->value);
 
-    const auto norm = graph.call(hc->value, hc_qa::deploy_norm);
+    orchestration::Tasks ready;
+#if DSV41_ENGRAM
+    auto engram_args = l2_bindings::engram(root);
+    ready = graph.call(engram_args->value, engram::deploy);
+#endif
+    const auto norm = graph.call(hc->value, hc_qa::deploy_norm, ready);
     const auto delivered = graph.call(hidden->value, mla_prolog::deploy_hidden, norm);
     const auto kv = graph.call(qkv->value, window_qkv::deploy_kv, delivered);
     const auto updated = graph.call(cache->value, window_cache::deploy_prepare, kv);
