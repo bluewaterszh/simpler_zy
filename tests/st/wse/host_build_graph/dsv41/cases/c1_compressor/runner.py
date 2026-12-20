@@ -109,7 +109,7 @@ def run_case(
             config = CallConfig()
             config.enable_chip_swimlane = chip_level
             config.output_prefix = str(work / "capture")
-            deployment.launch(entry, config=config).wait(timeout=600)
+            deployment.wait(deployment.launch(entry, config=config), timeout=600)
             check_placement(deployment, inputs, _read, placement=expected_rows)
             check_launches(config, entry, deployment, runs=1, expected_rounds=3 * count)
             for batch in range(count):

@@ -74,6 +74,9 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
 
 
 class Deployment(deploy.Binding):
+    _output_run: RunHandle | None = None
+    _confirmed: RunHandle | None = None
+
     def launch(self, entry, *, config=None):
         self.validate()
         config = config or CallConfig()
@@ -83,13 +86,27 @@ class Deployment(deploy.Binding):
             orch.submit_next_level_group(entry, list(self.arguments), config, workers=list(range(4)))
 
         completion = self.batch.launch(self.worker, root)
-        self.metadata["completion"] = completion
+        self._output_run = self.metadata["completion"] = completion
+        self._confirmed = None
         return completion
+
+    def wait(self, completion, *, timeout=None):
+        """Confirm one invocation before making any of its batches available."""
+        if (
+            not isinstance(completion, RunHandle)
+            or completion is not self._output_run
+            or completion is not self.metadata.get("completion")
+        ):
+            raise ValueError("expected the actual C1 producing Run")
+        if completion is not self._confirmed:
+            completion.wait(timeout=timeout)
+            self._confirmed = completion
 
     def output_bindings(self, batch):
         run = self.metadata.get("completion")
         if not isinstance(run, RunHandle) or not run.finalized or not 0 <= batch < self.batches:
             raise ValueError("expected a completed C1 batch")
+        self.wait(run)
         self.validate()
         rows = [self.fields[r, f"partial{batch}"].slice(2048 * t, 2048) for t, r in enumerate(self.roots)]
         result = {"latent": rows}

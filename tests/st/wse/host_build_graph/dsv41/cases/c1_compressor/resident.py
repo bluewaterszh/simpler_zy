@@ -95,7 +95,7 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
         deployment = program.prepare(worker, inputs, device_ids=device_ids)
         for _ in range(2):
             completion = deployment.launch(entry, config=config)
-            completion.wait(timeout=600)
+            deployment.wait(completion, timeout=600)
             for batch in range(count):
                 actual = _outputs(deployment, batch)["latent"]
                 suffix = f"_{batch}" if count == 2 else ""
