@@ -683,10 +683,10 @@ def audit(binding, arguments, inputs, *, placement=None):
         cores = submitted
         words.append(s[-1])
         assert task.tensor(80) == arguments[child].tensor(120)
-    requested = None if placement is None else placement["attention"]
-    pinned = placement is not None and placement["scan"] is not None
+    requested = domain.attention_request
+    pinned = domain.scan_request is not None
     if pinned:
-        assert tuple(scans) == placement["scan"]
+        assert tuple(scans) == domain.scan_request, "submitted Scan rows differ from the Q or Scan request"
     rounds, pairs, cost, selection, outputs = [], [], [], [], []
     for token in range(8):
         child, index = divmod(token, 2)

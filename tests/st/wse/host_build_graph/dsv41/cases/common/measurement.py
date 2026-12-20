@@ -69,6 +69,8 @@ class Observations(list):
         self.failed = []
         self.fail_after = None
         self.capture_inputs = False
+        self.capture_edge = False
+        self.edge_owners = set()
         self.attempts = []
         self.handles = []
 
@@ -145,18 +147,21 @@ def collect(work, *, edge=False):
         def observe(batch, view, *args, **kwargs):
             result = method(batch, view, *args, **kwargs)
             data = bytes(view.nbytes) if method.__name__ == "zero" else args[0] if args else kwargs["data"]
-            events.initializers.append(
-                dict(
-                    core=f"{view.device}/{view.core}",
-                    offset=view.offset,
-                    nbytes=view.nbytes,
-                    owner=repr(view.tensor.buffer.identity),
-                    worker=id(batch.worker),
-                    batch=id(batch),
-                    sha256=sha256(data).hexdigest(),
-                    method=method.__name__,
-                )
+            row = dict(
+                core=f"{view.device}/{view.core}",
+                offset=view.offset,
+                nbytes=view.nbytes,
+                owner=repr(view.tensor.buffer.identity),
+                worker=id(batch.worker),
+                batch=id(batch),
+                method=method.__name__,
             )
+            if events.capture_edge:
+                events.edge_owners.add(row["owner"])
+                row = Segment(data, **row)
+            else:
+                row["sha256"] = sha256(data).hexdigest()
+            events.initializers.append(row)
             return result
 
         return observe
@@ -229,11 +234,11 @@ def collect(work, *, edge=False):
         row = dict(op="h2d", core=core, offset=offset, nbytes=size)
         if edge:
             data = memoryview(src.host_view()).cast("B")[begin : begin + size]
-            if events.capture_inputs:
+            row.update(worker=id(self), owner=repr(dst.identity))
+            if events.capture_inputs or row["owner"] in events.edge_owners:
                 row = Segment(bytes(data), **row)
             else:
                 row["sha256"] = sha256(data).hexdigest()
-            row.update(worker=id(self), owner=repr(dst.identity))
             del data
         start = perf_counter_ns()
         try:
@@ -323,9 +328,11 @@ def classify_uploads(events, regions):
 
 def _piece(row, start, end):
     offset = start - row["offset"]
+    if isinstance(row, Segment) and (len(row.data) != row["nbytes"] or sha256(row.data).hexdigest() != row["sha256"]):
+        raise ValueError("changed or unavailable bytes at a split transfer boundary")
     if not offset and end - start == row["nbytes"]:
         return row["sha256"]
-    if not isinstance(row, Segment) or len(row.data) != row["nbytes"] or sha256(row.data).hexdigest() != row["sha256"]:
+    if not isinstance(row, Segment):
         raise ValueError("changed or unavailable bytes at a split transfer boundary")
     return sha256(row.data[offset : offset + end - start]).hexdigest()
 
@@ -367,26 +374,40 @@ def reconcile(events, regions, stable, writes, *, expected_writes):
     if actual != expected:
         raise ValueError(f"runtime write declaration differs: missing={expected - actual}, extra={actual - expected}")
 
+    uploads = _disjoint(row for row in events if row["op"] == "h2d")
+    match_uploads(uploads, final, edge_owners={row["owner"] for row in final})
+    if sum(totals["nbytes"].values()) != sum(n for _, _, n in required):
+        raise ValueError("incomplete static SRAM coverage")
+    return totals
+
+
+def match_uploads(uploads, expected, *, edge_owners):
+    """Consume both streams in the given order. Only contiguous edge bytes may share a transfer."""
     index = consumed = 0
-    for event in _disjoint(row for row in events if row["op"] == "h2d"):
+    for event in uploads:
         start = event["offset"]
         end = start + event["nbytes"]
+        if start >= end:
+            raise ValueError("empty SRAM upload")
         while start < end:
-            if index == len(final):
+            if index == len(expected):
                 raise ValueError("unexpected upload after complete static coverage")
-            row = final[index]
+            row = expected[index]
             if row["core"] != event["core"] or row["offset"] + consumed != start:
                 raise ValueError(f"incomplete static SRAM coverage at {_key(row)}")
             if (event["worker"], event["owner"]) != (row["worker"], row["owner"]):
                 raise ValueError("upload does not belong to this allocation generation")
+            if row["owner"] not in edge_owners and row["nbytes"] != event["nbytes"]:
+                raise ValueError(f"changed ordinary SRAM initializer at {_key(row)}")
             stop = min(end, row["offset"] + row["nbytes"])
+            if stop <= start:
+                raise ValueError("empty SRAM initializer")
             if _piece(event, start, stop) != _piece(row, start, stop):
-                raise ValueError(f"static bytes changed before the final observation at {_key(row)}")
+                raise ValueError(f"static bytes changed at {_key(row)}")
             consumed += stop - start
             start = stop
             if consumed == row["nbytes"]:
                 index += 1
                 consumed = 0
-    if index != len(final) or consumed or sum(totals["nbytes"].values()) != sum(n for _, _, n in required):
+    if index != len(expected) or consumed:
         raise ValueError("incomplete static SRAM coverage")
-    return totals

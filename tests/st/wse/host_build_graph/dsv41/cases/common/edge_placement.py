@@ -12,7 +12,11 @@
 import json
 from pathlib import Path
 
-from ...common.deployment import FA_GROUPS
+from ...common.deployment import FA_GROUPS, LI_GROUPS, core_lists
+
+_SCAN = "explicit scan_placement row in this invocation"
+_Q = "explicit q placement row in LI_GROUPS stripe order in this invocation"
+_ATTENTION = "explicit attention placement row in this invocation"
 
 
 def validate(plan, *, requested=None, exclusion=None):
@@ -26,10 +30,7 @@ def validate(plan, *, requested=None, exclusion=None):
         assert len(requested) == len(rows) and tuple(requested) == tuple(r["chosen"] for r in rows), (
             "requested placement"
         )
-        assert exclusion in (
-            "explicit scan_placement row in this invocation",
-            "explicit attention placement row in this invocation",
-        )
+        assert exclusion in (_SCAN, _Q, _ATTENTION)
     moves = []
     for row in rows:
         cost, current = row["cost"], row["chosen"]
@@ -100,11 +101,34 @@ def _coupled(token, universe, scan, scoring, lanes, roots, primary, endpoints):
     return rows
 
 
+def _requests(placement):
+    """Only explicit Q or Scan rows pin the scoring stripes. Attention is independent."""
+
+    def rows(name, width):
+        if placement is None or name not in placement:
+            return None
+        if placement[name] is None:
+            raise ValueError(f"{name} requires explicit placement rows")
+        return core_lists(placement[name], width)
+
+    q, scan = rows("q", 30), rows("scan", 30)
+    reason = _SCAN if scan is not None else None
+    if q is not None:
+        by_stripe = tuple(
+            tuple(row[owner % 30] for group in LI_GROUPS[2 * child : 2 * child + 2] for owner in group)
+            for child, row in enumerate(q)
+        )
+        assert scan is None or scan == by_stripe, "conflicting Scan and Q placement requests"
+        scan = by_stripe
+        reason = reason or _Q
+    return scan, reason, rows("attention", 20)
+
+
 class Domain:
     def __init__(self, binding, inputs, requested):
         self.binding = binding
         self.visible = inputs["attention"]["visible"]
-        self.requested = requested
+        self.scan_request, self.scan_reason, self.attention_request = _requests(requested)
         self.slots = [f"D{d}/C{c}" for d in binding.device_ids for c in range(30)]
         assert len(set(self.slots)) == 120
         self.scan = []
@@ -127,13 +151,12 @@ class Domain:
         for name in ("scan_q", "scan_weights"):
             assert {key for key in records[name] if key[0] == t} == keys
             assert all(_site(records[name][t, s]) == physical[s] for _, s in keys)
-        fixed = self.requested is not None and self.requested["scan"] is not None
         for s, chosen in enumerate(physical):
             _, _, n, k = scan["parts"][s]
             costs = {}
             for site in self.slots:
-                if fixed and site != chosen:
-                    costs[site] = "explicit scan_placement row in this invocation"
+                if self.scan_request is not None and site != chosen:
+                    costs[site] = self.scan_reason
                 else:
                     costs[site] = (
                         68 * n * (site not in local)
@@ -149,15 +172,14 @@ class Domain:
         front = self.binding.stages["front"].outputs
         windows = {_site(e) for e in front["window"].values()}
         rows = len({int(x) for x in self.visible[t] if x >= 0})
-        fixed = self.requested is not None and self.requested["attention"] is not None
         for block, chosen in enumerate(heads):
             h, lane = divmod(block, 5)
             queries = {_site(front["query"][rank]) for rank in FA_GROUPS[2 * t + h]}
             count = min(128, max(0, scan["count"] - 128 * (lane - 1))) if lane else 0
             costs = {}
             for site in self.slots:
-                if fixed and site != chosen:
-                    costs[site] = "explicit attention placement row in this invocation"
+                if self.attention_request is not None and site != chosen:
+                    costs[site] = _ATTENTION
                 else:
                     query = 32768 * (site not in queries)
                     window = 544 * rows * (not lane and site not in windows)
@@ -169,26 +191,20 @@ class Domain:
         assert len(self.scan) == 120 and len(self.partial) == 80
         target = Path(self.binding.capture_prefix + "-layer")
         summary = {}
-        for name, rows in (("score", self.scan), ("partial", self.partial)):
+        for name, rows, requested, reason in (
+            ("score", self.scan, self.scan_request, self.scan_reason),
+            ("partial", self.partial, self.attention_request, _ATTENTION),
+        ):
             plan = dict(rows=rows, slots=self.slots, selected=[r["chosen"] for r in rows])
             if self.binding.capture_prefix:
                 (target / f"{name}.json").write_text(json.dumps(plan, indent=2) + "\n")
-            placement = "scan" if name == "score" else "attention"
-            requested = None if self.requested is None else self.requested[placement]
             fixed = None
             if requested is not None:
-                width = 30 if name == "score" else 20
-                assert len(requested) == 4 and all(len(set(row)) == len(row) == width for row in requested)
                 fixed = tuple(
                     f"D{device}/C{core}"
                     for device, row in zip(self.binding.device_ids, requested, strict=True)
                     for core in row
                 )
-            reason = (
-                "explicit scan_placement row in this invocation"
-                if name == "score"
-                else "explicit attention placement row in this invocation"
-            )
             summary[name] = validate(plan, requested=fixed, exclusion=reason)
         if self.binding.capture_prefix:
             (target / "coupled.json").write_text(json.dumps(self.coupled, indent=2) + "\n")

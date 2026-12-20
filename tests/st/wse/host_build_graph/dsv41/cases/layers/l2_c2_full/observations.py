@@ -29,7 +29,7 @@ from ....common.host_binding import same_span
 from ....operators.hc_qa.kernels.orchestration.layout import ARENA_BYTES as HC_BYTES
 from ....operators.hc_qa.kernels.orchestration.layout import FIELDS as HC_FIELDS
 from ...common.golden.numerics import bf16, bf16_bytes
-from ...common.measurement import Segment
+from ...common.measurement import Segment, match_uploads
 from ...common.native_validation import read
 from ...common.scan_attention import CAPACITY, unpack
 
@@ -156,7 +156,7 @@ def _locate(frames, origins):
     return resolved
 
 
-def check_initialization(binding, inputs, events, planned, writes, *, scope):
+def check_initialization(binding, inputs, events, planned, writes, *, scope, edge_owners):
     """Account for the complete layer batch, including static fields outside Scan and FA."""
     worker = binding.worker
     sram, gm = [], []
@@ -171,8 +171,9 @@ def check_initialization(binding, inputs, events, planned, writes, *, scope):
     assert pool["nbytes"] == data.nbytes == actual["nbytes"]
     assert pool["owner"] == repr(actual["home_tensors"][0].buffer.identity)
     assert pool["sha256"] == sha256(data).hexdigest()
-    assert events[len(sram)] is pool and pool["start_ns"] >= sram[-1]["end_ns"]
-    assert planned and len(planned) == len(sram)
+    assert sram and events[len(sram)] is pool and pool["start_ns"] >= sram[-1]["end_ns"]
+    assert all(a["end_ns"] <= b["start_ns"] for a, b in zip(sram[:-1], sram[1:], strict=True))
+    assert planned
     assert writes
     intervals = defaultdict(list)
     origins = _windows(worker, binding.device_ids)
@@ -181,9 +182,7 @@ def check_initialization(binding, inputs, events, planned, writes, *, scope):
         assert item["nbytes"] > 0 and item["offset"] >= 0
         intervals[item["core"]].append((item["offset"], item["offset"] + item["nbytes"], item["owner"]))
     assert len(intervals) == 120
-    fields = ("core", "owner", "worker", "offset", "nbytes", "sha256")
-    for plan, upload in zip(planned, sram, strict=True):
-        assert all(plan[k] == upload[k] for k in fields), f"changed SRAM initializer at {plan}"
+    match_uploads(sram, planned, edge_owners=edge_owners)
     retained = _locate(_inventory(worker), origins)
     roots = {repr(key): value for key, value in origins.items()}
     dynamic, fixed = Counter(), Counter()
@@ -218,6 +217,10 @@ def check_initialization(binding, inputs, events, planned, writes, *, scope):
         allocations=len(touched),
         reserved=dict(dynamic),
         fixed_bytes=dict(fixed),
+        sram_initializers=len(planned),
+        edge_owners=sorted(edge_owners),
+        edge_initializers=sum(r["owner"] in edge_owners for r in planned),
+        edge_h2d=sum(r["owner"] in edge_owners for r in sram),
         sram_h2d=len(sram),
         sram_bytes=sum(r["nbytes"] for r in sram),
         gm_h2d=1,
@@ -410,7 +413,7 @@ def distinct_run(layer, control):
 
 @contextmanager
 def capture_x(worker, events, targets):
-    """Keep the measured Host payload only for the 80 HC input addresses."""
+    """Capture the 80 HC input payloads independently of the Scan and attention transfers."""
     if targets is None:
         yield
         return
@@ -549,7 +552,11 @@ class XInputs:
                 assert site.items() <= old.items(), f"replay changed X rank {site['rank']}"
             record.update(reuse="first", h2d_calls=0, h2d_bytes=0)
         else:
-            captured = [(i, e) for i, e in enumerate(current, begin) if isinstance(e, Segment)]
+            captured = [
+                (i, e)
+                for i, e in enumerate(current, begin)
+                if isinstance(e, Segment) and e["owner"] not in events.edge_owners
+            ]
             submit = next(e for e in current if e["op"] == "submit")
             assert all(e["end_ns"] <= submit["start_ns"] for _, e in captured)
             by_owner = {e["owner"]: (i, e) for i, e in captured}

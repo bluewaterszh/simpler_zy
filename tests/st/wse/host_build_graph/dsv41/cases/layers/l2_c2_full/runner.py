@@ -218,6 +218,11 @@ def _measure(program, worker, work, *, trial, inputs, built, devices, expected):
         single_layer = inputs.options["layer"] == 2 and not getattr(inputs, "publish_layer_output", False)
         scope = observations.LayerScope(worker, events) if single_layer else None
         targets = set() if x_inputs is not None else None
+        prepare_edge = program.edge.prepare_attention
+
+        def record_edge(*args, **kwargs):
+            with patch.object(events, "capture_edge", True):
+                return prepare_edge(*args, **kwargs)
 
         def preparation(binding, *args):
             observed["begin"] = len(events)
@@ -245,6 +250,7 @@ def _measure(program, worker, work, *, trial, inputs, built, devices, expected):
                 events.initializers[observed["planned_begin"] :],
                 writes,
                 scope=scope,
+                edge_owners=events.edge_owners,
             )
             if x_inputs is not None:
                 x_inputs.observe(work.name, binding, prepared, inputs, events, observed["begin"])
@@ -309,6 +315,7 @@ def _measure(program, worker, work, *, trial, inputs, built, devices, expected):
             observed["replay_counts"] = dict(replay, completion_waits=1, previous_handle_waits=1, h2d_bytes=0)
 
         with (
+            patch.object(program.edge, "prepare_attention", record_edge),
             patch.object(program, "_prepare", preparation),
             patch.object(program, "_execute", run),
             observations.capture_x(worker, events, targets),
@@ -345,6 +352,9 @@ def _observe(case, work, worker, built, inputs, expected, device_ids, chip_level
             edge_placement=placement,
         )
     edge_evidence = scan_attention.check_capture(binding, observation["events"])
+    initialization = observation["initialization"]
+    assert initialization["edge_owners"] == edge_evidence["allocation_ids"]
+    assert initialization["edge_h2d"] == sum(edge_evidence["h2d"]["calls"].values())
     edge_evidence["host"] = observation
     replay = None
     if trial.exercise:
@@ -430,7 +440,7 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3), resident=Fals
             assert edge["allocations"] == 212
             assert sum(edge["reserved"].values()) == 27_742_720
             assert max(edge["reserved"].values()) == 437_760
-            assert len(edge["stable"]) == sum(edge["h2d"]["calls"].values()) == 836
+            assert len(edge["stable"]) == 836
             assert sum(edge["h2d"]["nbytes"].values()) == 13_130_304
             assert len(edge["expected_writes"]) == 560
             assert sum(row["nbytes"] for row in edge["expected_writes"]) == 14_356_488
