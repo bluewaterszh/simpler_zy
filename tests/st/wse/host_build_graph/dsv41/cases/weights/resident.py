@@ -20,6 +20,7 @@ from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.mhc import fixture
+from tests.st.wse.host_build_graph.dsv41.cases.common.indexer_checks import check_replaced_input
 from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint
 from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
 from tests.st.wse.host_build_graph.dsv41.cases.hc_qa import golden as hc_golden
@@ -47,18 +48,6 @@ def _read_source(worker, endpoints):
     payloads = [_read(worker, endpoints[rank].address, 1024) for rank in range(80)]
     bits = np.concatenate([np.frombuffer(payload, "<u2").reshape(8, 64) for payload in payloads], axis=1)
     return payloads, bits
-
-
-def _source(worker, endpoints):
-    return dict(
-        worker=worker,
-        shape=[8, 5120],
-        dtype="bf16",
-        shards=[
-            dict(owner=rank, shape=[8, 64], column=64 * rank, endpoint=endpoints[rank], row_stride_bytes=128)
-            for rank in range(80)
-        ],
-    )
 
 
 def _placement(binding, deployment):
@@ -156,7 +145,6 @@ def _generation(
     operands = fixture(41080 + generation)
     binding = hc_program.prepare(worker, (operands, "fixed_batch"), device_ids=device_ids)
     endpoints = binding.output_endpoints["norm"]
-    source = _source(worker, endpoints)
     oracle_run = hc_program.launch(
         worker, hc_handle, binding, _config(work, f"generation-{generation}-hc-oracle", chip_level)
     )
@@ -182,7 +170,6 @@ def _generation(
         weight_members=members,
         resident_cores=80,
         weight_owner=members[37],
-        input_source=source,
     )
     producer_config = _config(work, f"generation-{generation}-hc-live", chip_level)
     consumer_config = _config(work, f"generation-{generation}-weights", chip_level)
@@ -190,7 +177,9 @@ def _generation(
 
     # The same real binding recomputes the normalized input on Device. The caller
     # performs no wait, done query, Worker query, copy or registration in between.
-    source["completion"] = hc_program.launch(worker, hc_handle, binding, producer_config)
+    completion = hc_program.launch(worker, hc_handle, binding, producer_config)
+    source = hc_program.resident_norm(binding, completion)
+    inputs["input_source"] = source
     deployment = program.prepare(
         worker,
         inputs,
@@ -222,6 +211,8 @@ def _generation(
         _check_launches(consumer_config, entry, rows, device_ids, deployment.transfers)
     checks = _check_consumer(worker, deployment, payloads, expected)
     assert _read_source(worker, endpoints)[0] == payloads
+    target = endpoints[2] if generation == 0 else deployment.transfers.tables[-1]
+    check_replaced_input(deployment, entry, target)
     entry.retire(completion)
     deployment.batch.close()
     return (

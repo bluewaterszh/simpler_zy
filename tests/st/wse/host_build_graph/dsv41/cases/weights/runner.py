@@ -132,7 +132,7 @@ def _check_launches(config, entry, rows, devices, transfers=None):
         for folder, child in folders.items():
             observed = json.loads((folder / "chip_swimlane_records.json").read_bytes())
             expected = [rows[child]]
-            if transfers is not None:
+            if transfers is not None and transfers.rows[child]:
                 expected.insert(0, transfers.rows[child])
             seen = []
             for task in observed["tasks"]:

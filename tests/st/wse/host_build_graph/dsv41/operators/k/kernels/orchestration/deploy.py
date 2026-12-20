@@ -16,7 +16,7 @@ import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TaskHandle, TensorArgType
 
 from .....common import fixed_global_regions as storage
-from .....common import indexer_exchange
+from .....common import indexer_exchange, indexer_runtime
 from .....common.c1_cache import index_generation
 from .....common.deployment import allocate_frames, core_lists, pack_core_list, require_die
 from .....common.host_binding import encode_bf16
@@ -25,6 +25,8 @@ from .....common.index_traffic import track_transfers
 from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
 from .latent_binding import validate_latent_k64, validate_latent_source
+
+X_BYTES = 128 * 64 * 2
 
 POST_NAMES = (
     "reduced",
@@ -228,7 +230,7 @@ def pipeline_field_sizes(inputs, *, member, owner, rows):
     """A packed X tile followed by a bounded workspace for this particular projection role."""
     members = tuple(inputs.get("k_members", range(8)))
     rank = members.index(member)
-    sizes = [("x", 16384), ("header", 64), ("wk", 16384), ("partial", 65536)]
+    sizes = [("x", X_BYTES), ("header", 64), ("wk", 16384), ("partial", 65536)]
     if (rank - members.index(owner)) % 8 < rows:
         sizes.append(("sum_table", 8 * 40))
     if (inputs.get("index_cache") or {}).get("split_k", {}).get("pending") and member != owner:
@@ -342,13 +344,32 @@ def _protected(worker, memories, devices, live_endpoints, source_records, extern
     return protected
 
 
+def _external_x(external, members, cores, rows):
+    """A native M128 tile is required only at the actual WK instruction."""
+    direct, sources = {}, []
+    if external is not None:
+        for rank, member in enumerate(members):
+            ep = external[member]
+            if not isinstance(ep, Endpoint) or ep.address.base % 2 or ep.nbytes < rows * 128:
+                raise ValueError("K external X requires an aligned BF16 prefix for every live row")
+            if (ep.child, ep.core) == (0, cores[rank]) and ep.nbytes >= X_BYTES:
+                direct[rank] = ep if ep.nbytes == X_BYTES else ep.slice(0, X_BYTES)
+                sources.append(direct[rank])
+            else:
+                sources.append(ep.slice(0, rows * 128))
+    return direct, tuple(sources)
+
+
 def _storage(inputs, memories, devices, members, owner, cores, rows, protected, batch, workspace_offset):
+    direct, borrowed = _external_x(inputs.get("input_bindings"), members, cores, rows)
     pipeline = "wk" in inputs
     fields, frames = {}, []
     plans = []
-    for member in members:
+    for rank, member in enumerate(members):
         if pipeline:
             sizes = pipeline_field_sizes(inputs, member=member, owner=owner, rows=rows)
+            if rank in direct:
+                sizes = sizes[1:]
         else:
             sizes = tuple((n, np.asarray(inputs[n]).nbytes) for n in POST_NAMES[:5]) + (
                 ("rope", 768),
@@ -367,22 +388,28 @@ def _storage(inputs, memories, devices, members, owner, cores, rows, protected, 
 
     if workspace_offset is None:
         sites = (cores, (), (), ())
-        if pipeline:
-            x_alloc, _ = allocate_frames(batch, memories, sites, 16384)
-        sizes = [length - (16384 if pipeline else 0) for _, length in plans]
+        receiving = tuple(k for r, k in enumerate(cores) if pipeline and r not in direct)
+        x_alloc, _ = allocate_frames(batch, memories, (receiving, (), (), ()), X_BYTES)
+        local = dict(zip(receiving, x_alloc[0], strict=True))
+        sizes = [length - plan.get("x", (0, 0))[1] for plan, length in plans]
         allocated, _ = allocate_frames(batch, memories, sites, (sizes, (), (), ()))
     for rank, (plan, end) in enumerate(plans):
         core = cores[rank]
+        x_bytes = plan.get("x", (0, 0))[1]
         if workspace_offset is None:
             base = allocated[0][rank]
-            x = x_alloc[0][rank] if pipeline else None
+            x = local.get(core)
         else:
             x = memories[0].get_base_addr(coreid=core) + workspace_offset
-            base = x + (16384 if pipeline else 0)
+            base = x + x_bytes
+            if rank in direct and direct[rank].address.base == base.base:
+                base = base + X_BYTES
+        if rank in direct:
+            fields[rank, "x"] = direct[rank]
         if pipeline:
-            frames.append(Endpoint(base, end - 16384, 0, core, devices[0]))
+            frames.append(Endpoint(base, end - x_bytes, 0, core, devices[0]))
         for name, (at, n) in plan.items():
-            address = x if name == "x" else base + (at - 16384 if pipeline else at)
+            address = x if name == "x" else base + (at - x_bytes)
             ep = Endpoint(address, n, 0, core, devices[0])
             if any(
                 (e.child, e.core) == (0, core)
@@ -392,13 +419,12 @@ def _storage(inputs, memories, devices, members, owner, cores, rows, protected, 
                 raise ValueError("K workspace overlaps a live resident Endpoint; choose a disjoint workspace_offset")
             fields[rank, name] = ep
 
-    return fields, tuple(frames)
+    return fields, tuple(frames), direct, borrowed
 
 
-def _initialize_fields(batch, inputs, fields, members, owner, rows, pages):
+def _initialize_fields(batch, inputs, fields, members, owner, rows, pages, direct):
     writes, prefix, immutable = [], [], []
     pending = "prefix_rows" in inputs
-    external = inputs.get("input_bindings")
     supplied = any(inputs.get(key) is not None for key in ("input_bindings", "latent_source", "latent_k64"))
     start = inputs.get("start", 0)
 
@@ -419,8 +445,8 @@ def _initialize_fields(batch, inputs, fields, members, owner, rows, pages):
             cols = np.asarray(inputs["x"])[:, 64 * rank : 64 * (rank + 1)]
             static(e, np.pad(cols, ((0, 128 - rows), (0, 0))).tobytes())
             return
-        if external is not None and external[members[rank]].nbytes != e.nbytes:
-            raise ValueError("K external X must bind a complete padded native Endpoint")
+        if rank in direct:
+            return
         if pending:
             part = batch.view(
                 e.tensor(shapes=(rows, 64), dtype=DataType.BFLOAT16), child=0, core=e.core, address=e.address
@@ -482,6 +508,8 @@ def _roles(worker, inputs, devices, placement):
     prefix_rows = inputs.get("prefix_rows")
     if sum(x is not None for x in (external, latent, shards, prefix_rows)) > 1:
         raise ValueError("choose one K input binding")
+    if not pipeline and any(value is not None for value in (external, latent, shards, prefix_rows)):
+        raise ValueError("K64 sources require the K projection pipeline")
     if observe_input and external is not None:
         raise ValueError("K input observation requires a local operand allocation")
     latent_image = validate_latent_k64(worker, shards, count, devices) if shards is not None else None
@@ -503,13 +531,15 @@ def _roles(worker, inputs, devices, placement):
     _validate_arrays(inputs, rows, pipeline, shards is None and prefix_rows is None)
     if external is not None and set(external) != set(members):
         raise ValueError("external K input bindings must cover exactly the ordered members")
-    return pipeline, members, count, owner, external, latent, shards, observe_input, cache, rows, mode, latent_image
+    return pipeline, members, owner, external, latent, shards, observe_input, cache, rows, mode, latent_image
 
 
-def _delivery(batch, devices, fields, members, count, rows, inputs, records):
+def _delivery(batch, devices, fields, members, rows, inputs, records, direct):
     moves = []
     external, shards = inputs.get("input_bindings"), inputs.get("latent_k64")
     for i, member in enumerate(members):
+        if i in direct:
+            continue
         destination = fields[i, "x"]
         if records:
             for row, source in enumerate(records):
@@ -517,16 +547,7 @@ def _delivery(batch, devices, fields, members, count, rows, inputs, records):
         elif external is not None or shards is not None:
             ep = external[member] if external is not None else shards["endpoints"][shards["owners"][i]]
             moves.append((ep.slice(0, 128 * rows), destination.slice(0, 128 * rows)))
-    if not moves:
-        return None
-    slots = {(e.child, e.core) for move in moves for e in move}
-    for core in range(30):
-        for child in range(4):
-            if len(slots) < count:
-                slots.add((child, core))
-    return indexer_exchange.prepare(
-        batch, moves, device_ids=devices, kernel=inputs.get("gather_kernel_id", 1), group=2, members=tuple(slots)
-    )
+    return indexer_exchange.prepare(batch, moves, device_ids=devices, kernel=inputs.get("gather_kernel_id", 1), group=2)
 
 
 def _prepare_cache(batch, devices, cache, targets, records, kernel):
@@ -542,6 +563,21 @@ def _prepare_cache(batch, devices, cache, targets, records, kernel):
     plan = indexer_exchange.prepare(batch, moves, device_ids=devices, kernel=kernel, group=5)
     storage.preflight(batch.worker, plan.targets, update=(generation, generation.revision))
     return generation, plan
+
+
+def _read_image(batch, immutable, borrowed, latent, records, producer, delivery, writeback):
+    operands = ()
+    if producer is not None:
+        borrowed = tuple(src for src, _ in producer.transfers)
+    elif records:
+        live = tuple(record["endpoint"] for record in records)
+        if latent.get("operand") is None:
+            borrowed = live
+        else:
+            operands = live
+    return indexer_runtime.read_image(
+        batch, immutable, exchanges=(producer, delivery, writeback), borrowed=borrowed, operands=operands
+    )
 
 
 def prepare(
@@ -560,7 +596,7 @@ def prepare(
     """Plan local K64 matrices, their ordered reduction and all requested record destinations."""
     worker = batch.worker
     devices = tuple(device_ids)
-    pipeline, members, count, owner, external, latent, shards, observe, cache, rows, mode, latent_image = _roles(
+    pipeline, members, owner, external, latent, shards, observe, cache, rows, mode, latent_image = _roles(
         worker, inputs, devices, placement
     )
     records = validate_latent_source(latent, rows) if latent is not None else ()
@@ -594,16 +630,20 @@ def prepare(
         for name in ("split_k", "split_s", "combined_k"):
             for view in pages[name]["pending"].values():
                 batch.retain(view)
-    fields, frames = _storage(
+    fields, frames, direct, borrowed = _storage(
         inputs, memories, devices, members, owner, cores, rows, protected, batch, workspace_offset
     )
-    ranges = tuple(storage.region(name, e.address, e.nbytes) for (_, name), e in fields.items())
+    ranges = tuple(
+        storage.region(name, e.address, e.nbytes)
+        for (rank, name), e in fields.items()
+        if name != "x" or rank not in direct
+    )
     storage.preflight(worker, ranges, disjoint=True)
     if workspace_offset is not None:
         storage.begin_writes(worker, ranges)
-    writes, prefix, immutable = _initialize_fields(batch, inputs, fields, members, owner, rows, pages)
-    delivery = _delivery(batch, devices, fields, members, count, rows, inputs, records) if pipeline else None
-    generation = writeback = image = None
+    writes, prefix, immutable = _initialize_fields(batch, inputs, fields, members, owner, rows, pages, direct)
+    delivery = _delivery(batch, devices, fields, members, rows, inputs, records, direct) if pipeline else None
+    generation = writeback = None
     traffic = {}
     if cache is not None:
         output = fields[members.index(owner), "records"]
@@ -618,9 +658,7 @@ def prepare(
             generation, writeback = _prepare_cache(
                 batch, devices, cache, targets, output, inputs.get("gather_kernel_id", 1)
             )
-    if workspace_offset is not None:
-        image = storage.Image(worker, immutable)
-        batch.callback(image.close)
+    image = _read_image(batch, immutable, borrowed, latent, records, producer, delivery, writeback)
     args = _arg_list(frames, fields, cores, members, owner, rows, mode, inputs, pages, start)
     return binding_type(
         worker,

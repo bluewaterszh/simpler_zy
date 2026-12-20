@@ -9,6 +9,7 @@
 
 """Exercise C2 publication and K admission with explicit Worker completion callbacks."""
 
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -223,7 +224,9 @@ def _reader(worker, generation):
         prefix=(),
         latent_image=generation,
     )
-    plan.root = SimpleNamespace(batch=batch, tasks=(plan.arguments,), children=(0,), validate=Mock())
+    plan.root = SimpleNamespace(
+        batch=batch, tasks=(plan.arguments,), children=(0,), images=(), reader_cleanup=ExitStack(), validate=Mock()
+    )
     handle = CallableHandle("sha256:" + "0" * 64, "CHIP_CALLABLE", "LOCAL_CHIP")
     return plan, Registration(plan, object(), handle)
 

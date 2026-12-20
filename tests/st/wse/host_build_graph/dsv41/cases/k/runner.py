@@ -18,6 +18,7 @@ from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
 from simpler_setup.runtime_builder import RuntimeBuilder
+from tests.st.wse.host_build_graph.dsv41.cases.common.indexer_checks import check_replaced_input
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_groups, read
 from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
 from tests.st.wse.host_build_graph.dsv41.cases.k import pipeline_case
@@ -53,13 +54,15 @@ def _binding_mode(worker, inputs, mode, memories, *, device_ids=(0, 1, 2, 3)):
     cache = None
     members = (5, 31, 62, 93, 17, 44, 75, 106)
     prepared.update(k_members=members, k_owner=62, kernel_id=4)
-    if mode == "external":
+    if mode in ("external", "local", "prefix"):
         bindings = {}
         for rank, owner in enumerate(members):
-            child, core = rank % 4, 20 + rank // 4
+            child, core = (rank % 4, 20 + rank // 4) if mode == "external" else (0, 10 + rank)
             payload = np.pad(
                 inputs["x"][:, rank * 64 : (rank + 1) * 64], ((0, 128 - len(inputs["x"])), (0, 0))
             ).tobytes()
+            if mode == "prefix":
+                payload = payload[: 128 * len(inputs["x"])]
             address = memories[child].get_base_addr(coreid=core) + 0x900000
             endpoint = Endpoint(address, len(payload), child, core, device_ids[child])
             upload(worker, address, payload)
@@ -98,6 +101,43 @@ def _binding_mode(worker, inputs, mode, memories, *, device_ids=(0, 1, 2, 3)):
     else:
         raise ValueError("unknown whole-operator native binding mode")
     return prepared, producer, cache
+
+
+def _check_external_reads(worker, binding, sources, mode):
+    """Test in-flight guards, exact exchange coverage and the actual input addresses."""
+    plan = binding.delivery
+    transfers = plan.transfers if plan is not None else ()
+    expected = []
+    direct = []
+    n = 128 * binding.rows
+    for rank, member in enumerate(binding.members):
+        source = sources[member]
+        tile = binding.fields[rank, "x"]
+        if mode == "local" or mode == "external" and rank in (0, 4):
+            assert tile is source and tile.nbytes == 16384
+            direct.append(rank)
+            size = 16384
+        else:
+            assert tile.address.base != source.address.base
+            expected.append((source.slice(0, n), tile.slice(0, n)))
+            size = n
+        byte = storage.region("last live byte", source.address + (size - 1), 1)
+        with pytest.raises(ValueError, match="reader"):
+            storage.preflight(worker, (byte,))
+        if size < source.nbytes:
+            storage.preflight(
+                worker, (storage.region("unused source tail", source.address + size, source.nbytes - size),)
+            )
+    assert tuple(expected) == transfers
+    if expected:
+        assert sum(table.nbytes for table in plan.tables) == 80 * len(expected)
+        assert plan.members == len({(e.child, e.core) for edge in expected for e in edge})
+        for table in plan.tables:
+            with pytest.raises(ValueError, match="reader"):
+                storage.preflight(worker, (storage.region("directory", table.address, table.nbytes),))
+    else:
+        assert plan is None and binding.root.children == (0,)
+    return direct
 
 
 def _check_reductions(worker, binding):
@@ -234,6 +274,9 @@ def run_case(
             config.output_prefix = str(work / f"capture-{len(evidence)}")
             registration = compiled.register(binding)
             run = binding.launch(registration, config)
+            direct = []
+            if "input_bindings" in inputs:
+                direct = _check_external_reads(worker, binding, inputs["input_bindings"], source_mode)
             binding.finish(run, timeout=600)
             check_projection(config.output_prefix, device_ids, binding=binding, entry=registration.handle)
             if cache is not None:
@@ -252,6 +295,7 @@ def run_case(
                     source_mode=source_mode,
                     k_postprocess=k_postprocess,
                     compute_devices=[binding.device_ids[0]],
+                    direct_x_ranks=direct,
                     compute_placement=[
                         dict(logical=member, child=child, core=core, device=device)
                         for member, (child, core, device) in binding.placement.items()
@@ -277,6 +321,14 @@ def run_case(
                     result["k_pipeline_" + name] = read(worker, endpoint, dtype, shape)[:rows][None]
                 if probe:
                     _check_changed_wk(worker, binding, inputs, registration)
+                if source_mode in ("external", "local", "prefix"):
+                    rank = len(evidence) - 1
+                    source = inputs["input_bindings"][binding.members[rank]]
+                    live = source if rank in direct else source.slice(0, 128 * rows)
+                    check_replaced_input(binding, registration, live)
+                if source_mode == "latent":
+                    source = binding.producer.transfers[0][0] if len(evidence) == 1 else binding.delivery.tables[-1]
+                    check_replaced_input(binding, registration, source)
                 registration.retire(run)
                 if probe:
                     _check_k_preflight(worker, inputs, device_ids, binding)

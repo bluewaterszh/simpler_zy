@@ -54,6 +54,8 @@ class Binding:
     def validate(self):
         if self.original != self._signature():
             raise ValueError("LI changed its issued stages or source outputs")
+        if self.producer is not None:
+            self.producer.image.require(self.worker, 0)
         for stage in (self.q_binding, self.weight_binding, self.k_binding):
             stage.validate()
 
@@ -114,7 +116,10 @@ def deploy(worker, inputs, *, device_ids, q_placement=None, k_placement=None, fi
         kernels = dict(q=0, exchange=1, weights=2, k=3)
         if bound:
             kernels["qa"] = qa_norm.KERNEL_ID
-        root = indexer_runtime.Root(batch, devices, stages, kernels)
+        images = (q.image, w.image, k.image)
+        if bound:
+            images += (producer.image,)
+        root = indexer_runtime.Root(batch, devices, stages, kernels, images=images)
         binding = Binding(root, producer, q, w, k, tuple(_frames(batch, q, w, k)))
     return binding
 

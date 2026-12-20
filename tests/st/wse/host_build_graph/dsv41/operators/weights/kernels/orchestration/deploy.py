@@ -16,7 +16,7 @@ import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from .....common import fixed_global_regions as storage
-from .....common import host_binding, indexer_exchange, peer_binding
+from .....common import host_binding, indexer_exchange, indexer_runtime, peer_binding
 from .....common.deployment import allocate_frames, pack_core_list, place_blocks, require_die
 from .....common.tensor_transfer import Endpoint
 from . import layout as L
@@ -110,7 +110,8 @@ class Prepared:
     writes: tuple
     cleanup: ExitStack
     batch: object
-    image: storage.Image | None = None
+    image: storage.Image
+    publication: object = None
     transfers: object = None
     input_dependencies: tuple = ()
     original: tuple = field(init=False, repr=False)
@@ -133,6 +134,7 @@ class Prepared:
             self.writes,
             self.batch,
             self.image,
+            self.publication,
             self.transfers,
             self.input_dependencies,
             tuple((f.control(), tuple(f.offsets.items()), f.extent) for f in self.frames),
@@ -148,9 +150,10 @@ class Prepared:
     def validate(self):
         if self._signature() != self.original:
             raise ValueError("weights changed its prepared operands")
-        if self.image is not None:
-            self.image.require(self.worker, 0)
-            storage.preflight(self.worker, self.writes)
+        self.image.require(self.worker, 0)
+        if self.publication is not None:
+            self.publication.require(self.worker)
+        storage.preflight(self.worker, self.writes)
         if self.transfers is not None:
             storage.preflight(self.worker, self.transfers.targets)
 
@@ -158,28 +161,24 @@ class Prepared:
         return {"weights": [(self.weight.address, self.weight.nbytes)]}
 
 
-def _transport(batch, source, count, targets, devices, kernel):
+def _live_rows(shard):
+    stride = shard.get("row_stride_bytes", 128)
+    endpoint = shard["endpoint"]
+    if stride == 128:
+        yield endpoint.slice(0, 1024)
+    else:
+        for row in range(8):
+            yield endpoint.slice(row * stride, 128)
+
+
+def _transport(batch, source, targets, devices, kernel):
     moves = []
     for target, shard in zip(targets, source["shards"], strict=True):
-        endpoint = shard["endpoint"]
-        stride = shard.get("row_stride_bytes", 128)
-        if stride == 128:
-            if not host_binding.same_span(target, endpoint.slice(0, 1024)):
-                moves.append((endpoint.slice(0, 1024), target))
-        else:
-            moves.extend((endpoint.slice(i * stride, 128), target.slice(i * 128, 128)) for i in range(8))
-    if not moves:
-        return None
-    members = [(e.child, e.core) for e in targets]
-    for src, _ in moves:
-        slot = src.child, src.core
-        if slot not in members:
-            members.append(slot)
-    for core in range(30):
-        for child in range(4):
-            if len(members) < count and (child, core) not in members:
-                members.append((child, core))
-    return indexer_exchange.prepare(batch, moves, device_ids=devices, kernel=kernel, group=4, members=members)
+        for index, value in enumerate(_live_rows(shard)):
+            row = target.slice(128 * index, value.nbytes)
+            if not host_binding.same_span(row, value):
+                moves.append((value, row))
+    return indexer_exchange.prepare(batch, moves, device_ids=devices, kernel=kernel, group=4)
 
 
 def _normalized(worker, batch, norm_operands, projection, source):
@@ -350,13 +349,11 @@ def prepare(
     output(result)
     plan = None
     if source is not None:
-        plan = _transport(
-            batch, source, inputs.get("resident_cores", 120), targets, devices, inputs.get("gather_kernel_id", 1)
-        )
-    image = None
-    if arena_offset is not None:
-        image = storage.Image(worker, immutable)
-        batch.callback(image.close)
+        plan = _transport(batch, source, targets, devices, inputs.get("gather_kernel_id", 1))
+    borrowed = ()
+    if source is not None:
+        borrowed = (row for shard in source["shards"] for row in _live_rows(shard))
+    image = indexer_runtime.read_image(batch, immutable, exchanges=(plan,), borrowed=borrowed)
     return binding_type(
         worker,
         devices,
@@ -376,6 +373,7 @@ def prepare(
         cleanup,
         batch=batch,
         image=image,
+        publication=source["publication"] if source else None,
         transfers=plan,
         input_dependencies=source["dependencies"] if source else (),
     )

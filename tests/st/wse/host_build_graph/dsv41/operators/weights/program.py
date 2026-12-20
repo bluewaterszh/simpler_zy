@@ -63,6 +63,13 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, arena_of
     source = validate_source(worker, inputs["input_source"]) if "input_source" in inputs else None
     if source is not None and "producer_stage" in source:
         raise ValueError("a pending norm requires the producing graph and its real dependency")
+    publication = source["publication"] if source is not None else None
+    if publication is not None:
+        if upstream is not None and upstream is not publication.producer:
+            raise ValueError("weights requires the actual HC norm producer")
+        upstream = publication.producer
+    elif upstream is not None and "norm_publication" in upstream:
+        raise ValueError("resident HC norm requires its published generation")
     with host_binding.preparation(worker, None, upstream) as batch:
         binding = deploy.prepare(
             worker,
@@ -83,6 +90,7 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, arena_of
             binding.device_ids,
             stages,
             kernels,
+            images=(binding.image,),
             dependencies=binding.input_dependencies,
             operands=(indexer_exchange.operand(batch, e) for e in (*binding.allocations, *binding.inputs)),
         )

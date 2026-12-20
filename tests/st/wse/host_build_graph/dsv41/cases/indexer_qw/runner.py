@@ -17,6 +17,7 @@ import numpy as np
 from simpler import Worker
 from simpler.task_interface import CallConfig
 
+from tests.st.wse.host_build_graph.dsv41.cases.common.indexer_checks import check_replaced_input
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
 from tests.st.wse.host_build_graph.dsv41.common import indexer_build, indexer_qw
@@ -124,6 +125,13 @@ def replay_and_rebind(work, device_ids, chip_level):
                     compare(value, expected[name], exact=True)
                 observed.append(results)
         addresses = tuple((v.child, v.core, v.offset) for pair in op.projection.inputs for v in pair)
+        frame = next(f for f in op.projection.frames.values() if f.rank == 0)
+        targets = {
+            "original": frame.endpoint("weight"),
+            "changed": next(iter(op.projection.tables.values()))[0],
+            "fresh": op.delivery.tables[0][2],
+        }
+        check_replaced_input(op, registration, targets[label])
         registration.retire(completion)
         op.batch.close()
         return addresses

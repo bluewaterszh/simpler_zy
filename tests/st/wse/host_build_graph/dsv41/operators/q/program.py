@@ -102,7 +102,8 @@ def prepare(
             device_ids=devices,
             placement=placement,
             arena_offset=arena_offset,
-            pending=qa is not None or fixture is not None,
+            qa=qa,
+            producer=fixture,
         )
         binding.qa = qa
         binding.fixture = fixture
@@ -121,6 +122,7 @@ def prepare(
             devices,
             stages,
             kernels,
+            images=(binding.image,),
             operands=(indexer_exchange.operand(batch, e) for e in binding.arenas),
             dependencies=binding.input_dependencies,
         )

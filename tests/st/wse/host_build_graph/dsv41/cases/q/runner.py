@@ -17,6 +17,7 @@ from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
 from simpler_setup.runtime_builder import RuntimeBuilder
+from tests.st.wse.host_build_graph.dsv41.cases.common.indexer_checks import check_replaced_input
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_groups, read
 from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
 from tests.st.wse.host_build_graph.dsv41.cases.q import application, golden, qa_norm_input
@@ -105,6 +106,9 @@ def run_case(
             completion = registration.launch(binding, config)
             registration.wait(completion, timeout=1800)
             check_projection(config.output_prefix, device_ids, binding=binding, entry=registration.handle)
+            if producer:
+                probe = binding.fixture.transfers[0][0] if not evidence else binding.transfers[0].tables[-1]
+                check_replaced_input(binding, registration, probe)
             registration.retire(completion)
             for guard in guards:
                 assert np.all(read(worker, guard, "u1", (guard.nbytes,)) == 0xA5)

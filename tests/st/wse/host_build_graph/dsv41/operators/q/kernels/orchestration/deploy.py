@@ -163,7 +163,7 @@ class Binding:
     allocations: tuple
     arenas: tuple
     writes: tuple
-    image: object
+    image: storage.Image
     original: tuple = field(init=False, repr=False)
 
     def _signature(self):
@@ -175,6 +175,7 @@ class Binding:
             self.arenas,
             tuple(tuple(row.items()) for row in self.allocations),
             self.writes,
+            self.image,
             self.placement,
             self.input_dependencies,
         )
@@ -185,8 +186,7 @@ class Binding:
     def validate(self):
         if self._signature() != self.original:
             raise ValueError("Q changed its original physical arguments or gather order")
-        if self.image is not None:
-            self.image.require(self.batch.worker, 0)
+        self.image.require(self.batch.worker, 0)
         storage.preflight(self.batch.worker, self.writes)
         for delivery in self.transfers:
             if delivery is not None:
@@ -398,9 +398,7 @@ def _initialize(batch, arenas, payloads, outputs):
                 batch.write(indexer_exchange.operand(batch, field), bytes(raw[offset : offset + field.nbytes]))
                 immutable.append(storage.region("Q immutable", field.address, field.nbytes))
             cursor = right
-    image = storage.Image(batch.worker, immutable)
-    batch.callback(image.close)
-    return image
+    return immutable
 
 
 def _resident_source(inputs, memories, devices, cores, owners, rows, placement, pending, arena_offset):
@@ -426,7 +424,7 @@ def _resident_source(inputs, memories, devices, cores, owners, rows, placement, 
     return qr, rows, occupied
 
 
-def prepare(batch, inputs, *, device_ids, arena_offset=0x10000, placement=None, pending=False):
+def prepare(batch, inputs, *, device_ids, arena_offset=0x10000, placement=None, qa=None, producer=None):
     """Bind the standalone observable route images and any actual projection roles."""
     if inputs["quant_mode"] not in (0, 1, 2):
         raise ValueError("unknown Q quantization profile")
@@ -435,7 +433,7 @@ def prepare(batch, inputs, *, device_ids, arena_offset=0x10000, placement=None, 
     cores, count, owners, logical_rank = _placement(inputs)
     rows = core_lists(placement, count)
     qr, rows, occupied = _resident_source(
-        inputs, memories, devices, cores, owners, rows, placement, pending, arena_offset
+        inputs, memories, devices, cores, owners, rows, placement, qa is not None or producer is not None, arena_offset
     )
     states = pack_initial_states(inputs, cores)
     sizes = {name: max(128, *(len(s[name]) for s in states)) for name in NATIVE_FIELDS}
@@ -497,7 +495,17 @@ def prepare(batch, inputs, *, device_ids, arena_offset=0x10000, placement=None, 
         )
     writes = tuple(storage.region("Q target", e.address, e.nbytes) for e in outputs)
     storage.preflight(batch.worker, writes, disjoint=True)
-    image = _initialize(batch, arenas, payloads, outputs)
+    immutable = _initialize(batch, arenas, payloads, outputs)
+    borrowed = operands = ()
+    if producer is not None:
+        borrowed = (src for src, _ in producer.transfers)
+    elif qa is not None:
+        operands = (ep for group in qa.inputs.values() for ep in group.values())
+    elif qr is not None:
+        borrowed = (shard[name] for shard in qr["shards"] for name in ("payload", "scale"))
+    image = indexer_runtime.read_image(
+        batch, immutable, exchanges=(*transfers, producer), borrowed=borrowed, operands=operands
+    )
     ready = qr["ready_after_task"] if qr is not None else None
     dependencies = (ready,) if isinstance(ready, TaskHandle) else ()
     return Binding(
@@ -526,6 +534,7 @@ class Projection:
     endpoints: dict
     operands: dict
     cleanup: object
+    readonly: tuple
 
 
 def _operand(batch, ep, *, shapes=None, dtype=DataType.UINT8):
@@ -571,8 +580,12 @@ def prepare_rows(batch, inputs, *, device_ids, qr, active, weights, post_group=N
                 if name in f.offsets:
                     batch.runtime_write(_operand(batch, f.endpoint(name)))
 
+    readonly = []
+
     def write(frame, name, payload):
-        batch.write(_operand(batch, frame.endpoint(name)), payload)
+        ep = frame.endpoint(name)
+        readonly.append(ep)
+        batch.write(_operand(batch, ep), payload)
 
     projecting = [[] for _ in devices]
     halves = []
@@ -608,9 +621,11 @@ def prepare_rows(batch, inputs, *, device_ids, qr, active, weights, post_group=N
             batch.retain(views[key])
         write(f, "post_ctl", f.post_control(mode, inputs["sine"][8, 0]))
         if transform:
+            readonly.append(f.endpoint("rope_tail"))
             batch.zero(_operand(batch, f.endpoint("rope_tail")))
             write(f, "hadamard", inputs["hadamard_transpose"].tobytes())
         target = f.endpoint("inputs")
+        readonly.append(target)
         tables[key] = (target, tuple(peers))
         table = prepare_sram_peers(
             batch, name="Q post", sources=[_operand(batch, e) for e in peers], targets=[_operand(batch, target)]
@@ -621,7 +636,15 @@ def prepare_rows(batch, inputs, *, device_ids, qr, active, weights, post_group=N
     arguments = L.arguments((projecting, post), inputs["kernel_id"])
     _post_group(arguments, post_group, post, devices)
     return Projection(
-        arguments, tuple(f.arena for f in frames.values()), frames, tables, tuple(qr), endpoints, operands, cleanup
+        arguments,
+        tuple(f.arena for f in frames.values()),
+        frames,
+        tables,
+        tuple(qr),
+        endpoints,
+        operands,
+        cleanup,
+        tuple(readonly),
     )
 
 
@@ -708,8 +731,15 @@ def prepare_packet(batch, inputs, *, device_ids, placement=None, kernel=0, gathe
         batch, memories, devices, positions, jobs, receivers, inputs["quant_mode"] != 2
     )
 
+    readonly = []
+
     def write(ep, raw):
+        readonly.append(ep)
         batch.write(indexer_exchange.operand(batch, ep), raw)
+
+    def zero(ep):
+        readonly.append(ep)
+        batch.zero(indexer_exchange.operand(batch, ep))
 
     def relative(i, ep):
         return ep.address.base - arenas[i].address.base
@@ -749,7 +779,7 @@ def prepare_packet(batch, inputs, *, device_ids, placement=None, kernel=0, gathe
         operand = fields[rank, "qr"]
         if qr is not None:
             inputs_to_deliver.extend(_qr_moves(qr, operand, 0, 10240))
-            batch.zero(indexer_exchange.operand(batch, operand.slice(1280, 7 * 1280)))
+            zero(operand.slice(1280, 7 * 1280))
             write(operand.slice(10240 + 40, 7 * 40), bytes([127]) * (7 * 40))
         else:
             write(operand, b"".join(host))
@@ -771,7 +801,7 @@ def prepare_packet(batch, inputs, *, device_ids, placement=None, kernel=0, gathe
                 values.append((src, target))
         transform = b""
         if inputs["quant_mode"] != 2:
-            batch.zero(indexer_exchange.operand(batch, rope.slice(8192, 8192)))
+            zero(rope.slice(8192, 8192))
             transform = inputs["hadamard_transpose"].tobytes()
         record = fields[rank, "records"]
         runtime.append(record)
@@ -802,5 +832,5 @@ def prepare_packet(batch, inputs, *, device_ids, placement=None, kernel=0, gathe
         tuple(metadata),
         tuple(arenas.values()),
         writes,
-        None,
+        indexer_runtime.read_image(batch, exchanges=transfers, operands=readonly),
     )

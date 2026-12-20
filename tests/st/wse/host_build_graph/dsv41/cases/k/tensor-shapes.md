@@ -42,9 +42,13 @@ K verifies the original C2 publication and its ordered endpoint identities
 before uploading metadata. It rechecks the same image before submission
 and holds the live prefixes through the final consumer. A replacement
 publication requires a new K binding.
-External X bindings cover the complete padded tensor. The same segment
-gather reads only the live rows from each K64 shard. The destination
-allocation supplies the zero-filled tail. In a composed graph the final
+A complete external BF16 X tile on the consuming Core supplies the
+original 16,384 bytes in place. Every other source must cover the
+aligned live prefix of 128 bytes per row. Only this prefix travels
+to a local tile, where the binding initializes the zero-filled tail.
+The original source spans and the transfer directories retain their
+content generation through completion. Replacing either invalidates
+the prepared binding. In a composed graph the final
 compressor writes four or eight live rows into the K tile itself.
 Only the remaining 124 or 120 rows receive a static zero fill.
 

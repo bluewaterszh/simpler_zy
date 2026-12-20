@@ -137,6 +137,7 @@ class Prepared:
     scan_operands: dict
     allocations: tuple
     cleanup: ExitStack
+    image: storage.Image
     signature: tuple = field(init=False, repr=False)
 
     def _signature(self):
@@ -147,6 +148,7 @@ class Prepared:
             tuple(qr.inputs),
             tuple((name, tuple(map(storage.arguments, tasks))) for name, tasks in self.arguments.items()),
             self.projection,
+            self.image,
             self.delivery,
             self.allocations,
             tuple((key, tuple(value.items())) for key, value in self.scan_operands.items()),
@@ -196,6 +198,7 @@ class Prepared:
     def validate(self):
         if self.signature != self._signature():
             raise ValueError("Indexer Q/W operands, allocation or active Scan roles changed")
+        self.image.require(self.batch.worker, 0)
         self.delivery.validate()
 
 
@@ -237,8 +240,20 @@ def prepare_rows(batch, inputs, *, device_ids, active, qr, norm, front, scan_pla
         cleanup.callback(child.cleanup.pop_all().close)
     arguments = dict(idx_weights=w.arguments, idx_qb=q.arguments[0], idx_post=q.arguments[1])
     allocations = (*initial, *(ep.tensor() for child in (w, q) for ep in child.allocations))
+    initial_regions = (storage.Region("QR input", (base,), size) for base, size in map(storage.native_span, initial))
+    image = indexer_runtime.read_image(batch, initial_regions, operands=q.readonly)
     return Prepared(
-        batch, front, scan_plan, arguments, q, w, dict(q.endpoints, query_rows=1), q.operands, allocations, cleanup
+        batch,
+        front,
+        scan_plan,
+        arguments,
+        q,
+        w,
+        dict(q.endpoints, query_rows=1),
+        q.operands,
+        allocations,
+        cleanup,
+        image,
     )
 
 
@@ -293,5 +308,7 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), q_placement=None, scope_
         prepared = prepare_host(
             batch, inputs, device_ids=device_ids, scope_owners=scope_owners, q_placement=q_placement
         )
-        prepared.root = indexer_runtime.Root(batch, device_ids, prepared.arguments, QW_IDS)
+        prepared.root = indexer_runtime.Root(
+            batch, device_ids, prepared.arguments, QW_IDS, images=(prepared.image, prepared.delivery.image)
+        )
     return prepared

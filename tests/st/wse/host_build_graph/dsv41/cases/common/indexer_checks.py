@@ -16,9 +16,12 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
+import pytest
+
 from simpler_setup.tools.wse.barrier_records import associate, endpoint, read_records
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 
+from ...common.exchange.native import upload
 from .dispatch_counts import capture_counts
 from .native_validation import read
 
@@ -212,6 +215,20 @@ def _transfers(binding):
         yield binding.writeback
     elif hasattr(binding, "transfers"):
         yield binding.transfers
+
+
+def check_replaced_input(binding, registration, ep):
+    """Replace one byte after the final observation and reject replay before submission."""
+    worker = binding.root.batch.worker
+    last = ep.slice(ep.nbytes - 1, 1)
+    value = int(read(worker, last, "u1", (1,))[0])
+    upload(worker, last.address, bytes([value ^ 1]))
+    with pytest.MonkeyPatch.context() as guard:
+        guard.setattr(worker, "submit", lambda *_, **kw: pytest.fail("stale Indexer input reached submit"))
+        with pytest.raises(ValueError, match="generation"):
+            binding.validate()
+        with pytest.raises(ValueError, match="generation"):
+            registration.launch(binding)
 
 
 def check_directory(raw, items):

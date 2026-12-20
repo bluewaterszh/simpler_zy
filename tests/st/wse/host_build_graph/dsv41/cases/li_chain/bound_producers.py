@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import numpy as np
 from simpler.task_interface import DataType
 
+from tests.st.wse.host_build_graph.dsv41.common import indexer_runtime
 from tests.st.wse.host_build_graph.dsv41.common.deployment import allocate_frames, core_lists, require_die
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.qa_norm_input import pending_source
@@ -28,6 +29,7 @@ class Binding:
     latent: dict
     outputs: dict
     frames: tuple
+    image: object
 
 
 def prepare(batch, inputs, *, device_ids=(0, 1, 2, 3), placement=None):
@@ -71,4 +73,6 @@ def prepare(batch, inputs, *, device_ids=(0, 1, 2, 3), placement=None):
         bound_normalized_x=tuple(normalized),
         bound_latent_output=(ep,),
     )
-    return Binding(qa, qr, tuple(norm), latent, outputs, tuple(fields))
+    qa_sources = (ep for group in qa.inputs.values() for ep in group.values())
+    image = indexer_runtime.read_image(batch, operands=(*normalized, *qa_sources))
+    return Binding(qa, qr, tuple(norm), latent, outputs, tuple(fields), image)

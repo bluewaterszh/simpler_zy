@@ -135,6 +135,7 @@ def prepare(
             devices,
             stages,
             kernels,
+            images=(binding.image,),
             operands=(indexer_exchange.operand(batch, e) for e in (*binding.frames, *binding.fields.values())),
             dependencies=binding.input_dependencies,
             children=tuple(sorted(workers)),

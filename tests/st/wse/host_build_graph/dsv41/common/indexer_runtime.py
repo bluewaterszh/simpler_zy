@@ -9,18 +9,41 @@
 
 """One generated native root and one owned registration per Indexer invocation."""
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
 
 from simpler.callable_identity import CallableHandle
 from simpler.task_interface import CallConfig, ChipCallable, TaskArgs, TaskHandle
-from simpler.worker import RunHandle
+from simpler.worker import RunHandle, RunReclamationUnconfirmed
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
+from . import fixed_global_regions as storage
 from . import host_binding
 from .orchestration.native_arguments import NativeBindings
+
+
+def read_image(batch, regions=(), *, exchanges=(), operands=(), borrowed=()):
+    """Freeze exact static SRAM content, including the directories consumed by indirect loads."""
+    spans = list(regions)
+    seen = set()
+    for ep in borrowed:
+        # Retain the original address for this batch. An addressless root view
+        # would permanently reserve the borrowed offset in the Worker allocator.
+        view = batch.view(ep.tensor(), address=ep.address, child=ep.child, core=ep.core)
+        batch.protect(view)
+        if view.device != ep.device_id:
+            raise ValueError("Indexer read-only source has the wrong physical Device")
+        batch.retain(view)
+        seen.add((ep.address.base, ep.nbytes))
+    seen.update((ep.address.base, ep.nbytes) for ep in operands)
+    seen.update((ep.address.base, ep.nbytes) for plan in exchanges if plan is not None for ep in plan.tables)
+    spans.extend(storage.Region("Indexer input", (address,), size) for address, size in sorted(seen))
+    image = storage.Image(batch.worker, spans)
+    batch.callback(image.close)
+    return image
 
 
 def empty():
@@ -76,7 +99,7 @@ class Program:
 
 
 class Root:
-    def __init__(self, batch, devices, stages, kernels, *, operands=(), dependencies=(), children=(0, 1, 2, 3)):
+    def __init__(self, batch, devices, stages, kernels, *, images, operands=(), dependencies=(), children=(0, 1, 2, 3)):
         self.batch = batch
         self.abi = NativeBindings(batch.worker, devices)
         self.abi.bind_operands(batch, operands)
@@ -94,12 +117,17 @@ class Root:
             or not set(self.children) <= set(range(4))
         ):
             raise ValueError("one Indexer dispatch per participating Device required")
-        self._original = self.batch, self.abi, self.kernels, self.children
+        self.images = tuple(images)
+        self.reader_cleanup = ExitStack()
+        batch.callback(self.reader_cleanup.close)
+        self._original = self.batch, self.abi, self.kernels, self.children, self.images
 
     def validate(self):
-        if (self.batch, self.abi, self.kernels, self.children) != self._original:
+        if (self.batch, self.abi, self.kernels, self.children, self.images) != self._original:
             raise ValueError("Indexer root changed its batch, child roles or participants")
         self.abi.require_live(self.batch, self.tasks)
+        for image in self.images:
+            image.require(self.batch.worker, 0)
 
 
 @dataclass(eq=False)
@@ -112,6 +140,8 @@ class Registration:
 
     def __post_init__(self):
         self._root = self.binding.root
+        self._readers = ExitStack()
+        self._root.reader_cleanup.callback(self._readers.close)
         self._identity = self.binding, self.binary, self.handle
         self._issued = self._token()
         self._last = None
@@ -164,7 +194,19 @@ class Registration:
             )
 
         try:
-            run = root.batch.launch(root.batch.worker, graph)
+            # Retain before entering Worker.submit. The same reservation also covers graph construction.
+            self._readers.close()
+            try:
+                for image in root.images:
+                    image.retain(root.batch.worker, self._readers)
+                    image.require(root.batch.worker, 0)
+                run = root.batch.launch(root.batch.worker, graph)
+            except RunReclamationUnconfirmed:
+                storage.quarantine(root.batch.worker)
+                raise
+            except BaseException:
+                self._readers.close()
+                raise
             if not isinstance(run, RunHandle) or run is previous:
                 raise ValueError("Indexer launch requires its own new RunHandle")
             with self._lock:
@@ -174,13 +216,25 @@ class Registration:
             with self._lock:
                 self._busy = False
 
+    def _wait(self, completion, timeout):
+        try:
+            completion.wait(timeout=timeout)
+        except RunReclamationUnconfirmed:
+            storage.quarantine(self._root.batch.worker)
+            raise
+        except BaseException:
+            if completion.finalized:
+                self._readers.close()
+            raise
+        self._readers.close()
+
     def wait(self, completion, timeout=None):
         with self._lock:
             if self._busy or self.retired or completion is not self._last or completion is None:
                 raise ValueError("Indexer wait requires the latest issued RunHandle")
             self._busy = True
         try:
-            completion.wait(timeout=timeout)
+            self._wait(completion, timeout)
             with self._lock:
                 self._completed = completion
         finally:
@@ -198,7 +252,7 @@ class Registration:
             self._busy = True
         try:
             if self._completed is not completion:
-                completion.wait()
+                self._wait(completion, None)
             with self._lock:
                 self.retired = True
             host_binding.retire_registrations(self._root.batch.worker, (self.handle,))
