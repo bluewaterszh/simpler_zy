@@ -10,15 +10,17 @@
 """Build and submit the shared C2 program for standalone calls."""
 
 import logging
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, ChipCallable, CoreCallable
-from simpler.worker import RunReclamationUnconfirmed
+from simpler.worker import RunHandle, RunReclamationUnconfirmed
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
+from ...common import compressor_binding, host_binding
 from ...common import fixed_global_regions as storage
 from ...common.peer_binding import retain_operands
 from .kernels.orchestration import deploy
@@ -69,11 +71,77 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     )
 
 
+@dataclass
 class Deployment(deploy.Binding):
-    def launch(self, entry, *, config=None, consumers=(), calls=None):
-        previous = self.metadata.get("completion")
-        if previous is not None:
-            previous.wait()
+    _output_run: tuple | None = field(init=False, default=None, repr=False)
+    _confirmed: RunHandle | None = field(init=False, default=None, repr=False)
+    _active: list = field(init=False, default_factory=list, repr=False)
+
+    def __post_init__(self):
+        self.batch.callback(self._release)
+
+    def validate(self):
+        storage.preflight(self.worker, self.writes)
+        super().validate()
+
+    def _retire(self, error):
+        failure = error
+        while self._active:
+            current, revision = self._active.pop()
+            try:
+                current.complete(self.worker, revision=revision, error=failure)
+            except BaseException as exc:
+                if current.pending:
+                    storage.quarantine(self.worker)
+                if failure is None:
+                    failure = exc
+                else:
+                    logging.getLogger(__name__).exception("Secondary C2 retirement failure")
+        if error is None and failure is not None:
+            self._output_run = None
+            raise failure
+        if failure is None:
+            self._confirmed = self._output_run[0]
+            if self.cache is not None:
+                self.metadata["revision"] = self.metadata["generation"].revision
+
+    def _release(self):
+        """A replacement can follow a direct RunHandle.wait without an output observation."""
+        if not self._active:
+            return
+        if self._output_run is None:
+            self._retire(RuntimeError("C2 submission did not return a handle"))
+            return
+        try:
+            self._output_run[0].wait()
+        except BaseException as error:
+            self._retire(error)
+        else:
+            self._retire(None)
+
+    def wait(self, completion, *, timeout=None):
+        if (
+            self._output_run is None
+            or not isinstance(completion, RunHandle)
+            or completion is not self._output_run[0]
+            or completion is not self.metadata.get("completion")
+        ):
+            raise ValueError("C2 requires its actual producing completion")
+        if self._confirmed is completion:
+            return
+        try:
+            completion.wait(timeout=timeout)
+        except BaseException as error:
+            if completion.finalized or isinstance(error, RunReclamationUnconfirmed):
+                host_binding.rollback_batch(self.batch)
+            raise
+        if not completion.finalized:
+            raise ValueError("C2 completion has not finalized")
+        self._retire(None)
+
+    def launch(self, entry, *, config=None, consumers=()):
+        if self._output_run is not None:
+            self.wait(self._output_run[0])
         for consumer in consumers:
             consumer.wait()
         self.validate()
@@ -84,16 +152,14 @@ class Deployment(deploy.Binding):
             if self.cache["pool"]["generation"] is not image:
                 raise ValueError("compressor pool publication changed after preparation")
             storage.preflight(self.worker, self.pool_updates, permit=permit, update=(image, revision))
-        # One completed write advances each new output image from revision zero to one.
         outputs = {
-            field: storage.Image(
+            name: storage.Image(
                 self.worker,
-                (storage.region(field, self.fields[rank, field].address, 512) for rank in range(8)),
+                (storage.region(name, self.fields[rank, name].address, 512) for rank in range(8)),
             )
-            for field in ("latent", "state")
+            for name in ("latent", "state")
         }
         scratch = storage.stable_parts(self.writes, tuple(r for result in outputs.values() for r in result.regions))
-        active = []
         config = config or CallConfig()
 
         def root(orch, _args, _config):
@@ -102,42 +168,62 @@ class Deployment(deploy.Binding):
             storage.begin_writes(self.worker, scratch)
             for result in outputs.values():
                 storage.begin_writes(self.worker, result.regions, update=(result, 0))
-                active.append((result, 0))
+                self._active.append((result, 0))
             if image is not None:
                 issued = storage.begin_writes(self.worker, self.pool_updates, permit=permit, update=(image, revision))
-                active.append((image, revision))
+                self._active.append((image, revision))
             orch.submit_next_level_group(entry, list(self.arguments), config, workers=list(range(4)))
             if image is not None:
                 storage.written(permit, issued)
 
-        def completed(error):
-            if isinstance(error, RunReclamationUnconfirmed):
-                storage.quarantine(self.worker)
-                return
-            failure = error
-            for current, version in reversed(active):
-                try:
-                    current.complete(self.worker, revision=version, error=failure)
-                except BaseException as exc:
-                    if current.pending:
-                        storage.quarantine(self.worker)
-                    if failure is None:
-                        failure = exc
-                    else:
-                        logging.getLogger(__name__).exception("Secondary C2 retirement failure")
-            if image is not None:
-                self.metadata["revision"] = image.revision
-            if error is None and failure is not None:
-                raise failure
-
-        readers = (self.uploads.image, *(p.generation for p in self.norm_publications))
-        if calls is not None:
-            run = calls.submit(root, callback=completed, readers=readers)
-        else:
-            run = storage.submit(self.worker, root, readers=readers, callback=completed)
+        self._output_run = None
+        try:
+            run = self.batch.launch(self.worker, root)
+        except BaseException:
+            host_binding.rollback_batch(self.batch)
+            raise
         self.metadata["completion"] = run
         self._output_run = run, outputs
         return run
+
+    def _require_outputs(self, completion):
+        self.wait(completion)
+        super().validate()
+        for image in self._output_run[1].values():
+            image.require(self.worker, 1)
+
+    def output_bindings(self):
+        self._require_outputs(self.metadata.get("completion"))
+        return {
+            name: [(self.fields[i, field].address, 512) for i in range(8)]
+            for name, field in (("c2_state", "state"), ("latent_k64", "latent"))
+        }
+
+    def _publication(self, name, completion, owners):
+        value = super().output(name, completion, owners=owners)
+        value["publication"] = deploy.Publication(
+            self, name, completion, self._output_run[1][name], owners, tuple(value["endpoints"].values())
+        )
+        return value
+
+    def output(self, field, completion):
+        self._require_outputs(completion)
+        return self._publication(field, completion, self.options["owners"])
+
+    def resident_outputs(self, completion, *, latent_owners=None):
+        self._require_outputs(completion)
+        owners = self.options["owners"]
+        labels = owners
+        if latent_owners is not None:
+            if not isinstance(latent_owners, (tuple, list, range)):
+                raise ValueError("C2 publication requires ordered logical owners")
+            labels = tuple(latent_owners)
+            if len(labels) != 8 or len(set(labels)) != 8 or any(type(o) is not int or not 0 <= o < 120 for o in labels):
+                raise ValueError("C2 publication requires eight ordered logical owners")
+        return dict(
+            latent_k64=self._publication("latent", completion, labels),
+            c2_state=self._publication("state", completion, owners),
+        )
 
 
 def prepare(
@@ -147,27 +233,39 @@ def prepare(
     device_ids=(0, 1, 2, 3),
     placement=None,
     members=None,
-    global_offset=8 * 1024**2,
     arena_offset=16 * 1024**2,
-    build_dir=None,
-    pto_isa_root=None,
 ):
-    """Keep the external operator's fixed workspace and the caller's existing memory cursor."""
-    binding = deploy.prepare(
-        worker,
-        inputs,
-        device_ids=device_ids,
-        placement=placement,
-        members=members,
-        arena_offset=arena_offset,
-        binding_type=Deployment,
-    )
-    generation = binding.cache["pool"]["generation"] if binding.cache is not None else None
-    binding.metadata.update(
-        permit=inputs.get("pool_write"),
-        generation=generation,
-        revision=generation.revision if generation is not None else 0,
-        next_global_offset=global_offset,
-    )
-    binding.uploads.initialize()
-    return binding
+    """Adopt completed HC frames and initialize one fixed SRAM batch."""
+    upstream = []
+    for source in deploy.activations(inputs):
+        if isinstance(source, dict):
+            compressor_binding.activation(source, worker, None)
+            publication = source["publication"]
+            if not isinstance(publication.completion, RunHandle):
+                raise ValueError("C2 standalone preparation requires completed resident producers")
+            if all(producer is not publication.producer for producer in upstream):
+                publication.completion.wait()
+                upstream.append(publication.producer)
+    with host_binding.preparation(worker, None, *upstream) as batch:
+        cache = inputs.get("main_cache")
+        generation = cache["pool"]["generation"] if cache is not None else None
+        with ExitStack() as protected:
+            if generation is not None:
+                generation.retain(worker, protected)
+            binding = deploy.prepare(
+                batch,
+                inputs,
+                device_ids=device_ids,
+                placement=placement,
+                members=members,
+                arena_offset=arena_offset,
+                binding_type=Deployment,
+            )
+        permit = inputs.get("pool_write")
+        revision = generation.revision if generation is not None else 0
+        if generation is not None:
+            if permit is not None:
+                permit.expect(binding.pool_updates)
+            storage.preflight(worker, binding.pool_updates, permit=permit, update=(generation, revision))
+        binding.metadata.update(permit=permit, generation=generation, revision=revision)
+        return binding

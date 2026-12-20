@@ -17,10 +17,12 @@ from pathlib import Path
 
 import pytest
 from simpler.task_interface import TaskArgs, TensorArgType
+from simpler.wse import SramBinding
 
 from simpler_setup.tools.wse.barrier_records import associate, endpoint, read_records
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint
+from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
 
 
 def check_table(worker, target, sources, read):
@@ -69,6 +71,31 @@ def _check_home(binding, args, child, rank, header):
 
 def check_placement(binding, members, read, *, placement=None, sources=()):
     worker, devices = binding.worker, binding.device_ids
+    assert isinstance(binding.batch, SramBinding) and binding.batch.worker is worker
+    static = {
+        "header",
+        "wk",
+        "wg",
+        "table",
+        "routes",
+        "gamma",
+        "carry",
+        "rotation",
+        "latent_table",
+        "x0",
+        "x1",
+        "source0",
+        "source1",
+    }
+    expected = {(e.address.base, e.nbytes) for (_, name), e in binding.fields.items() if name in static}
+    assert {(a, r.size) for r in binding.image.regions for a in r.starts} == expected
+    assert binding.image.readers == 1
+    for rank, name in ((0, "wk"), (79, "wg"), (0, "table"), (7, "latent_table")):
+        field = binding.fields[rank, name]
+        for offset in (0, field.nbytes - 1):
+            with pytest.raises(ValueError, match="retained fixed content reader"):
+                storage.preflight(worker, [storage.region(name, field.address + offset, 1)])
+    binding.validate()
     partials = [binding.fields[r, "kg"] for r in range(80)]
     assert len({(e.device_id, e.core) for e in partials}) == 80
     ranks = [[] for _ in devices]

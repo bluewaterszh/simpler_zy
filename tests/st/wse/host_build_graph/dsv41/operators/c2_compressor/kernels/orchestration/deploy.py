@@ -9,6 +9,7 @@
 
 """Bind the complete C2 projection and its local or distributed output receivers."""
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -20,8 +21,7 @@ from .....common import compressor_binding, peer_binding
 from .....common import fixed_global_regions as storage
 from .....common.c1_cache import cache_slots, main_updates
 from .....common.deployment import pack_core_list, require_die
-from .....common.exchange.native import upload
-from .....common.host_binding import encode_bf16, resident_dependencies
+from .....common.host_binding import encode_bf16
 from .....common.tensor_transfer import Endpoint
 from . import layout as L
 
@@ -125,8 +125,7 @@ class Publication:
 
 @dataclass
 class Binding:
-    worker: object
-    batch: object
+    batch: SramBinding
     device_ids: tuple
     placement: tuple
     ranks: tuple
@@ -140,12 +139,15 @@ class Binding:
     source_bindings: tuple
     cache: object
     pool_updates: tuple
-    uploads: object
     writes: tuple
+    image: storage.Image = field(init=False)
     norm_publications: tuple = ()
     metadata: dict = field(default_factory=dict)
     original: tuple = field(init=False, repr=False)
-    _output_run: tuple | None = field(init=False, default=None, repr=False)
+
+    @property
+    def worker(self):
+        return self.batch.worker
 
     def _signature(self):
         return (
@@ -165,7 +167,7 @@ class Binding:
             self.norm_publications,
             id(self.cache),
             self._pool_signature(),
-            id(self.uploads),
+            self.image,
             self.pool_updates,
             self.writes,
         )
@@ -187,7 +189,7 @@ class Binding:
             pool["global_offset"],
         )
 
-    def _validate_sources(self):
+    def validate(self):
         for c, (args, ranks) in enumerate(zip(self.arguments, self.ranks, strict=True)):
             mask = _writer_mask(self.roles, ranks, self.options["main"])
             last = args.scalar(SCALARS - 1)
@@ -200,8 +202,7 @@ class Binding:
                 raise ValueError("invalid C2 writer mask or reserved rank bits")
         if self._signature() != self.original:
             raise ValueError("compressor changed its prepared operands")
-        if self.uploads is not None:
-            self.uploads.verify()
+        self.image.require(self.worker, 0)
         for publication in self.norm_publications:
             publication.require(self.worker)
         if self.cache is not None:
@@ -216,68 +217,19 @@ class Binding:
             if expected != self.pool_updates:
                 raise ValueError("compressor pool publication changed after preparation")
 
-    def validate(self):
-        self._validate_sources()
-        if self.uploads is not None:
-            storage.preflight(self.worker, self.writes)
-
-    def _require_outputs(self, completion):
+    def resident_outputs(self, completion):
         if completion is None or completion is not self.metadata.get("completion"):
             raise ValueError("C2 requires its actual producing completion")
-        if self.uploads is not None:
-            if (
-                self._output_run is None
-                or completion is not self._output_run[0]
-                or not isinstance(completion, RunHandle)
-            ):
-                raise ValueError("C2 requires its actual producing completion")
-            completion.wait()
-            self._validate_sources()
-            for image in self._output_run[1].values():
-                image.require(self.worker, 1)
+        return dict(latent_k64=self.output("latent", completion), c2_state=self.output("state", completion))
 
-    def output_bindings(self):
-        if self.uploads is not None:
-            self._require_outputs(self.metadata.get("completion"))
-        return {
-            name: [(self.fields[i, field].address, 512) for i in range(8)]
-            for name, field in (("c2_state", "state"), ("latent_k64", "latent"))
-        }
-
-    def _output(self, field, completion, owners):
+    def output(self, field, completion, *, owners=None):
         eps = tuple(self.fields[i, field] for i in range(8))
         latent = field == "latent"
+        owners = self.options["owners"] if owners is None else owners
         value = _residency(self.worker, self.device_ids, owners, eps, latent=latent, completion=completion)
         if latent:
             value["backing_bytes"] = eps[0].nbytes
-        if self.uploads is not None:
-            value["publication"] = Publication(self, field, completion, self._output_run[1][field], owners, eps)
         return value
-
-    def output(self, field, completion):
-        if self.uploads is not None:
-            self._require_outputs(completion)
-        return self._output(field, completion, self.options["owners"])
-
-    def resident_outputs(self, completion, *, latent_owners=None):
-        self._require_outputs(completion)
-        owners = self.options["owners"]
-        if latent_owners is not None:
-            if not isinstance(latent_owners, (tuple, list, range)):
-                raise ValueError("C2 publication requires ordered logical owners")
-            labels = tuple(latent_owners)
-            if (
-                self.uploads is None
-                or len(labels) != 8
-                or len(set(labels)) != 8
-                or any(type(o) is not int or not 0 <= o < 120 for o in labels)
-            ):
-                raise ValueError("C2 publication requires eight ordered logical owners")
-        else:
-            labels = owners
-        return dict(
-            latent_k64=self._output("latent", completion, labels), c2_state=self._output("state", completion, owners)
-        )
 
 
 def _bind_prefixes(task, binding, operands, child, targets):
@@ -335,13 +287,7 @@ def _arguments(binding, operands, targets, group):
             task.add_scalar(home)
             for r in ranks:
                 following = operands.get((1, r))
-                if following is not None:
-                    held.add_tensor(following, TensorArgType.INPUT)
                 task.add_scalar(0 if following is None else storage.native_span(following)[0])
-            for n, parts in enumerate(binding.source_bindings):
-                for r, (e, _) in enumerate(parts):
-                    if e.child == child and (r, f"source{n}") in binding.fields:
-                        held.add_tensor(e.tensor(), TensorArgType.INPUT)
             if held.tensor_count():
                 indirect.append((child, held))
         tasks.append(task)
@@ -350,9 +296,8 @@ def _arguments(binding, operands, targets, group):
     binding.writer_masks = tuple(masks)
 
 
-def _bind_rank(binding, inputs, sources, rotation, slots, r, plan, gathers, write, table):
-    fields, role = binding.fields, plan.role
-    operands = {}
+def _bind_rank(fields, inputs, rotation, slots, r, plan, gathers, write, *, paired):
+    role = plan.role
     selected = [0, 0]
     if role.pool != L.MISSING:
         write(fields[r, "gamma"], np.asarray(inputs["gamma"], "<f4").reshape(512).tobytes())
@@ -362,62 +307,49 @@ def _bind_rank(binding, inputs, sources, rotation, slots, r, plan, gathers, writ
             write(fields[r, "rotation"], rotation[role.pool :: 4].tobytes())
             for b, pos in enumerate(slots[role.pool :: 4]):
                 selected[b] = int(pos)
-    write(fields[r, "header"], plan.header(selected, gathers, paired=binding.batch is not None and len(sources) == 2))
+    write(fields[r, "header"], plan.header(selected, gathers, paired=paired))
     if role.routes:
         write(fields[r, "routes"], role.routes)
     for name in ("wk", "wg"):
         write(fields[r, name], encode_bf16(np.asarray(inputs[name])[:, r * 64 : (r + 1) * 64].T))
-    for n, source in enumerate(sources):
-        parts = binding.source_bindings[n]
-        if not parts:
-            e = fields[r, f"x{n}"]
-            write(e, encode_bf16(np.asarray(source)[:, r * 64 : (r + 1) * 64]))
-        else:
-            e, stride = parts[r]
-            if gathers & (1 << n):
-                dst = fields[r, f"source{n}"]
-                table("C2 hidden", [e.slice(row * stride, 128) for row in range(8)], (dst,))
-                operands[n, r] = dst.tensor()
-                continue
-        operands[n, r] = (
-            source[r].tensor
-            if binding.batch is not None and parts
-            else e.tensor(shapes=(8, 64), dtype=DataType.BFLOAT16)
-        )
-    return operands
+
+
+def _activation(binding, source, n, r, gathers, view, write, table):
+    parts = binding.source_bindings[n]
+    if not parts:
+        e = binding.fields[r, f"x{n}"]
+        return write(e, encode_bf16(np.asarray(source)[:, r * 64 : (r + 1) * 64]), activation=True)
+    e, stride = parts[r]
+    if isinstance(source, dict):
+        x = view(e, activation=True)
+        binding.batch.protect(x)
+    else:
+        x = source[r]
+    if gathers & (1 << n):
+        dst = binding.fields[r, f"source{n}"]
+        table("C2 hidden", [view(e.slice(row * stride, 128)) for row in range(8)], (dst,))
+        return view(dst)
+    return x
 
 
 def _populate(binding, plans, inputs, sources, targets, rotation, slots):
-    batch, uploads, fields = binding.batch, binding.uploads, binding.fields
-    writes = []
+    batch, fields = binding.batch, binding.fields
+    writes, static = [], []
     operands = {}
 
-    def view(e):
-        return batch.view(e.tensor(), child=e.child, core=e.core, address=e.address)
+    def view(e, *, activation=False):
+        tensor = e.tensor(shapes=(8, 64), dtype=DataType.BFLOAT16) if activation else e.tensor()
+        return batch.view(tensor, child=e.child, core=e.core, address=e.address)
 
-    def write(e, data):
-        if len(data) != e.nbytes:
-            raise ValueError("C2 field does not match its physical extent")
-        if batch is not None:
-            batch.write(view(e), data)
-        else:
-            uploads.add(upload, e.address, data)
+    def write(e, data, *, activation=False):
+        target = view(e, activation=activation)
+        batch.write(target, data)
+        static.append(storage.region("C2 static", e.address, e.nbytes))
+        return target
 
     def table(name, src, dst):
-        if batch is not None:
-            peer_binding.prepare_sram_peers(
-                batch, name=name, sources=tuple(view(e) for e in src), targets=tuple(view(e) for e in dst)
-            )
-        else:
-            for child in {e.child for e in dst}:
-                memory = binding.worker.device_memory(worker_id=child)
-                if not all(peer_binding.sram_visible(memory, source) for source in src):
-                    raise ValueError("C2 source SRAM is outside the admitted physical domain")
-            payload = b"".join(
-                peer_binding._encode_endpoint(e.address.base, e.nbytes, e.device_id, e.core) for e in src
-            )
-            for e in dst:
-                write(e, payload)
+        peer_binding.prepare_sram_peers(batch, name=name, sources=src, targets=tuple(view(e) for e in dst))
+        static.extend(storage.region(name, e.address, len(src) * peer_binding.ENDPOINT_BYTES) for e in dst)
 
     for r, ((plan, gathers), frame) in enumerate(zip(plans, binding.frames, strict=True)):
         for name, (at, size) in plan.fields.items():
@@ -433,9 +365,7 @@ def _populate(binding, plans, inputs, sources, targets, rotation, slots):
                 fields[role.latent, "following"] = Endpoint(
                     second.address, second.nbytes, second.child, second.core, second.device
                 )
-                peer_binding.prepare_sram_peers(
-                    batch, name="C2 second K prefix", sources=(second,), targets=(view(fields[r, "next_prefix"]),)
-                )
+                table("C2 second K prefix", (second,), (fields[r, "next_prefix"],))
         for name in ("kg", "next_carry", "rotated", "normalized", "scratch", "latent"):
             if name not in plan.fields:
                 continue
@@ -443,10 +373,16 @@ def _populate(binding, plans, inputs, sources, targets, rotation, slots):
             if name == "latent":
                 e = e.slice(0, 512)
             writes.append(storage.region(name, e.address, e.nbytes))
-            if batch is not None:
-                batch.runtime_write(view(e))
-        operands.update(_bind_rank(binding, inputs, sources, rotation, slots, r, plan, gathers, write, table))
-    table("C2 partial", [fields[i, "kg"] for i in range(80)], [ep for (_, n), ep in fields.items() if n == "table"])
+            batch.runtime_write(view(e))
+        _bind_rank(fields, inputs, rotation, slots, r, plan, gathers, write, paired=bool(targets) and len(sources) == 2)
+        for n, source in enumerate(sources):
+            x = _activation(binding, source, n, r, gathers, view, write, table)
+            if n and not targets:
+                binding.batch.retain(x)
+            operands[n, r] = x.tensor
+    table(
+        "C2 partial", [view(fields[i, "kg"]) for i in range(80)], [ep for (_, n), ep in fields.items() if n == "table"]
+    )
     pools = sorted((role.pool, r) for r, role in enumerate(binding.roles) if role.pool != L.MISSING)
     for r, role in enumerate(binding.roles):
         if role.latent == L.MISSING:
@@ -455,9 +391,11 @@ def _populate(binding, plans, inputs, sources, targets, rotation, slots):
         for _, producer in pools:
             if producer != r:
                 ordinal = role.latent - int(role.latent > binding.roles[producer].latent)
-                src.append(fields[producer, "normalized"].slice(128 * ordinal, 128))
+                src.append(view(fields[producer, "normalized"].slice(128 * ordinal, 128)))
         table("C2 latent", src, (fields[r, "latent_table"],))
     binding.writes = tuple(writes)
+    binding.image = storage.Image(binding.worker, static, batch=batch)
+    storage.activate_batch(batch, (binding.image,))
     return operands
 
 
@@ -467,8 +405,6 @@ def _validate_projection(inputs, sources, devices, batch, targets):
         raise ValueError("C2 projection requires ratio=2")
     if type(start) is not int or not 0 <= start <= 131072 - 8 * len(sources):
         raise ValueError("invalid C2 cache range")
-    if (batch is None) != (not targets):
-        raise ValueError("composed C2 requires the actual eight K input receivers per batch")
     if targets:
         sites = compressor_binding.prefixes(batch, targets, devices, 4, len(sources))
         if sites != tuple((0, r) for r in range(8)):
@@ -483,42 +419,42 @@ def _validate_projection(inputs, sources, devices, batch, targets):
     return start
 
 
+def activations(inputs):
+    sources = [inputs["norm"] if "norm" in inputs else inputs["x"]]
+    if "following" in inputs:
+        sources.append(inputs["following"])
+    return sources
+
+
 def prepare(
-    worker,
+    batch,
     inputs,
     *,
     device_ids=(0, 1, 2, 3),
     placement=None,
     members=None,
-    arena_offset=16 * 1024**2,
+    arena_offset=None,
     targets=(),
     group_id=3,
     binding_type=Binding,
 ):
     """Plan every field before the outer owner initializes the shared SRAM batch."""
-    batch = worker if isinstance(worker, SramBinding) else None
-    worker = batch.worker if batch is not None else worker
+    if (arena_offset is None) != bool(targets):
+        raise ValueError("composed C2 requires the actual eight K input receivers per batch")
+    worker = batch.worker
     devices = tuple(device_ids)
     members = tuple(range(80)) if members is None else tuple(members)
     sites, ranks = compressor_binding.positions(members, placement)
-    sources = [inputs["norm"] if "norm" in inputs else inputs["x"]]
-    if "following" in inputs:
-        sources.append(inputs["following"])
+    sources = activations(inputs)
     bindings = tuple(compressor_binding.activation(source, worker, batch) for source in sources)
-    dependencies = resident_dependencies(
-        {
-            str(i): dict(endpoints=bindings[i], completion=src.get("completion"))
-            for i, src in enumerate(sources)
-            if isinstance(src, dict)
-        }
-    )
-    if dependencies:
-        raise ValueError("C2 standalone preparation requires completed resident producers")
     publications = tuple(src["publication"] for src in sources if isinstance(src, dict))
-    for publication in publications:
-        publication.require(worker)
-        if not publication.completion.finalized:
-            raise ValueError("HC norm completion not finalized")
+    if publications:
+        held = ExitStack()
+        batch.callback(held.close)
+        for publication in dict.fromkeys(publications):
+            if not publication.completion.finalized:
+                raise ValueError("HC norm completion not finalized")
+            publication.generation.retain(worker, held)
     memories = require_die(worker, devices)
     start = _validate_projection(inputs, sources, devices, batch, targets)
     cache = inputs.get("main_cache")
@@ -542,25 +478,18 @@ def prepare(
     if targets and any(gathers for _, gathers in plans):
         raise ValueError("composed C2 requires each pending HC activation on its physical projection Core")
     frames = compressor_binding.frames(
-        worker, memories, devices, sites, ranks, [p.size for p, _ in plans], batch, arena_offset, bindings
+        worker,
+        memories,
+        devices,
+        sites,
+        ranks,
+        [p.size for p, _ in plans],
+        batch if targets else None,
+        arena_offset,
+        bindings,
     )
-    uploads = peer_binding.Uploads(worker, memories, devices) if batch is None else None
-    if uploads is not None:
-        for publication in publications:
-            uploads.protect(publication.generation)
-        for act in bindings:
-            uploads.borrow(e for e, _ in act)
-        if cache is not None:
-            generation = cache["pool"]["generation"]
-            uploads.protect(generation)
-            if inputs.get("pool_write") is not None:
-                inputs["pool_write"].expect(pool_updates)
-            storage.preflight(
-                worker, pool_updates, permit=inputs.get("pool_write"), update=(generation, generation.revision)
-            )
     options = dict(batches=len(sources), owners=members[:8], start=start, main=cache is not None)
     binding = binding_type(
-        worker,
         batch,
         devices,
         sites,
@@ -575,11 +504,11 @@ def prepare(
         bindings,
         cache,
         pool_updates,
-        uploads,
         (),
         norm_publications=publications,
     )
     operands = _populate(binding, plans, inputs, sources, targets, rotation, slots)
     _arguments(binding, operands, targets, group_id)
     binding.original = binding._signature()
+    binding.validate()
     return binding

@@ -70,6 +70,40 @@ def _check_norm_sources(worker, inputs, sources, device_ids):
                 program.prepare(worker, dict(inputs, norm=bad), device_ids=device_ids)
 
 
+def _check_preserved(worker, sources, readbacks):
+    for batch, source_binding in enumerate(sources):
+        observed = np.concatenate(
+            [
+                (np.frombuffer(_read(worker, shard["endpoint"].address, 1024), "<u2").astype("<u4") << 16)
+                .view("<f4")
+                .reshape(8, 64)
+                for shard in source_binding["shards"]
+            ],
+            axis=1,
+        )
+        np.testing.assert_array_equal(observed, readbacks[batch])
+
+
+def _check_rejected_preparations(worker, inputs, cache_reference, overlap, members, placement, device_ids):
+    options = dict(placement=placement, members=members, device_ids=device_ids)
+    with pytest.MonkeyPatch.context() as guard:
+        guard.setattr(worker, "copy_to", lambda *a, **kw: pytest.fail("invalid C2 preparation reached upload"))
+        guard.setattr(worker, "submit", lambda *a, **kw: pytest.fail("invalid C2 preparation reached submit"))
+        if cache_reference is not None:
+            with pytest.raises(ValueError, match="main_rotation shape"):
+                program.prepare(worker, dict(inputs, main_rotation=inputs["main_rotation"][:4]), **options)
+            pool = inputs["main_cache"]["pool"]
+            assert pool["generation"].revision == 0
+            np.testing.assert_array_equal(
+                np.frombuffer(_read(worker, pool["addresses"][0], pool["nbytes"]), "u1").reshape(
+                    cache_reference["pool"].shape
+                ),
+                cache_reference["pool"],
+            )
+        with pytest.raises(ValueError, match="live SRAM"):
+            program.prepare(worker, inputs, arena_offset=overlap, **options)
+
+
 def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=None, device_ids=(0, 1, 2, 3)):
     if case not in ("norm", "norm_following", "norm_following_main_cache"):
         raise ValueError("unknown original resident compressor mode")
@@ -78,7 +112,6 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=
     profile = json.loads(Path(os.environ["DSV41_PROFILE"]).read_text())
     previous = RuntimeBuilder._LIB_DIR
     RuntimeBuilder._LIB_DIR = Path(profile["lib_dir"])
-    pin = None
     worker = Worker(
         level=3,
         platform=platform,
@@ -88,9 +121,9 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=
         num_sub_workers=0,
     )
     try:
-        compiled = program.build(platform, build_dir=work / "build-compressor", pto_isa_root=pin)
+        compiled = program.build(platform, build_dir=work / "build-compressor")
         entry = compiled.register(worker)
-        producer_entry = hc_program.register(worker, platform, build_dir=work / "build-producer", pto_isa_root=pin)
+        producer_entry = hc_program.register(worker, platform, build_dir=work / "build-producer")
         worker.init()
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
@@ -109,7 +142,7 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=
             _check_norm_sources(worker, inputs, sources, device_ids)
         members = [4 * (rank // 4) + (1, 0, 2, 3)[rank % 4] for rank in range(80)] if count == 2 else list(range(80))
         assert [sum(owner % 4 == child for owner in members) for child in range(4)] == [20] * 4
-        cache = None
+        cache = cache_reference = None
         if case == "norm_following_main_cache":
             cache_reference = cache_golden.make_inputs("cross_page_two_batches")
             for batch, value in enumerate(values):
@@ -127,61 +160,27 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=
             )
             inputs["main_cache"] = cache
             inputs["main_rotation"] = np.concatenate([data["rotation"] for data in cache_reference["batches"]])
-            with pytest.raises(ValueError, match="main_rotation shape"):
-                program.prepare(
-                    worker,
-                    dict(inputs, main_rotation=inputs["main_rotation"][:4]),
-                    members=members,
-                    build_dir=work / "build-transfer",
-                    pto_isa_root=pin,
-                    device_ids=device_ids,
-                )
-            np.testing.assert_array_equal(
-                np.frombuffer(_read(worker, cache["pool"]["addresses"][0], cache["pool"]["nbytes"]), "u1").reshape(
-                    cache_reference["pool"].shape
-                ),
-                cache_reference["pool"],
-            )
             expected_pool = cache_golden.reference(cache_reference)["compressed_pool"][0]
             slots = cache_slots(cache_reference["main"], len(expected_pool), logical["start"] // 2, 8)
             assert len(set(map(int, slots))) == 8
             untouched = np.ones(len(expected_pool), dtype=bool)
             untouched[slots] = False
-        # Every source stays live until the compressor acknowledges consumption.
         source = sources[-1]["shards"][-1]["endpoint"]
         window = worker.device_memory(worker_id=source.child).get_base_addr(coreid=source.core)
-        with pytest.raises(ValueError, match="live SRAM"):
-            program.prepare(
-                worker,
-                inputs,
-                arena_offset=source.address.base - window.base,
-                placement=placement,
-                members=members,
-                build_dir=work / "build-transfer",
-                pto_isa_root=pin,
-                device_ids=device_ids,
-            )
-        for batch, source_binding in enumerate(sources):
-            observed = np.concatenate(
-                [
-                    (np.frombuffer(_read(worker, shard["endpoint"].address, 1024), "<u2").astype("<u4") << 16)
-                    .view("<f4")
-                    .reshape(8, 64)
-                    for shard in source_binding["shards"]
-                ],
-                axis=1,
-            )
-            np.testing.assert_array_equal(observed, readbacks[batch])
-        # The same deterministic producer is live; prepare must fence it before control access.
+        # The caller holds both HC allocations across failed binding attempts.
         completion = hc_program.launch(worker, producer_entry, producer, config)
         sources[-1].update(hc_program.resident_norm(producer, completion))
+        retained = producer["cleanup"].pop_all()
+        _check_rejected_preparations(
+            worker, inputs, cache_reference, source.address.base - window.base, members, placement, device_ids
+        )
+        _check_preserved(worker, sources, readbacks)
+        producer["cleanup"].callback(retained.close)
         deployment = program.prepare(
             worker,
             inputs,
             placement=placement,
             members=members,
-            build_dir=work / "build-transfer",
-            pto_isa_root=pin,
             device_ids=device_ids,
         )
         if cache is not None:
@@ -191,7 +190,7 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=
         previous_output = None
         for round_index in range(2):
             run = deployment.launch(entry, config=config)
-            run.wait(timeout=600)
+            deployment.wait(run, timeout=600)
             previous_output = _check_publication(deployment, run, previous_output)
             if logical["start"] & 1:
                 carry = np.frombuffer(_read(worker, deployment.fields[0, "carry"].address, 4096), "<f4").reshape(2, 512)
@@ -203,6 +202,7 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=
                 else:
                     compare(actual[name], value, atol=0.002, rtol=0.016, max_nrms=0.008)
             if cache is not None:
+                assert cache["pool"]["generation"].revision == round_index + 1
                 actual_pool = np.frombuffer(
                     _read(worker, cache["pool"]["addresses"][0], cache["pool"]["nbytes"]), "u1"
                 ).reshape(expected_pool.shape)
@@ -219,17 +219,7 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=
                     )
                 )
         assert deployment.options["batches"] == count
-        for batch, source_binding in enumerate(sources):
-            observed = np.concatenate(
-                [
-                    (np.frombuffer(_read(worker, shard["endpoint"].address, 1024), "<u2").astype("<u4") << 16)
-                    .view("<f4")
-                    .reshape(8, 64)
-                    for shard in source_binding["shards"]
-                ],
-                axis=1,
-            )
-            np.testing.assert_array_equal(observed, readbacks[batch])
+        _check_preserved(worker, sources, readbacks)
         check_placement(deployment, members, _read, placement=placement, sources=sources)
         check_launches(config, entry, deployment, runs=2, expected_rounds=3 * count + 1)
         sync = {"status": "not requested"}
@@ -252,6 +242,7 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=
             acknowledgement="completed invocation and output reads before arena reuse",
         )
         (work / "resident-verdict.json").write_text(json.dumps(verdict, indent=2) + "\n")
+        deployment.batch.close()
         producer["batch"].close()
         return verdict
     finally:

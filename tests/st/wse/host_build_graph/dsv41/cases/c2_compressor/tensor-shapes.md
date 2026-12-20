@@ -8,6 +8,13 @@ The standalone cases use the supplied member and placement order.
 The layer uses the exact physical owners of the eighty HC normalization shards.
 Group 3 contains all 320 physical PEs in Device, Core and PE order.
 
+The standalone program prepares one fixed SRAM batch at the requested arena offset.
+It registers the headers, weights, Host shards, carry, scales, rotation and all indirect
+tables as one static image. The same check holds for dynamically allocated frames in
+a composed invocation. Replay keeps this generation until the batch retires. Runtime
+writes exclude all those bytes and target only the used part of the latent buffer.
+Only the main-cache variant passes the actual writable home-GM view to the writer.
+
 The standalone resident entry takes the HC producer's current norm publication.
 Each successful Run supplies 80 ordered BF16[8,64] slices at its own physical frame offsets with 128 B row strides.
 Preparation checks the actual Run, Worker, allocation lifetime, generation and all ordered endpoints before uploading.
@@ -36,6 +43,11 @@ The resident two-batch cache case checks both invocations, all eight mapped reco
 A single invocation uses four Group barriers for one batch and seven for two batches.
 
 Standalone C2 publishes two content images after the producing Run succeeds.
+Call `deployment.wait(run, timeout=600)` on the handle returned by `deployment.launch`.
+An interrupted wait leaves the same handle and updates live. Direct `run.wait()` also
+works. The first output access, replay or retirement checks that terminal outcome.
+Close `deployment.batch` after the final observation. Reprepare after a confirmed
+submission failure. Unconfirmed cleanup requires Worker teardown.
 Each image covers the eight live 512-byte outputs of one field.
 The unused half of each standalone latent allocation is outside the published data.
 A replay issues fresh images, even when the contents are identical.
