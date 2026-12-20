@@ -7,21 +7,21 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""C1 and C2 full-history scans and C1 candidate rescoring on 15 Cores per token."""
+"""Bind projection records, ordered Scan shards and their terminal storage."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from enum import Enum
 
 import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
+from .....common import fixed_global_regions as storage
 from .....common import host_binding
-from .....common.c1_cache import bind_index_cache, bind_main_cache, cache_outputs
-from .....common.deployment import CORES, LI_GROUPS, require_die
-from .....common.exchange import native as exchange
-from .....common.host_binding import encode_bf16
+from .....common.candidate_pool import require_candidates
+from .....common.deployment import CORES, LI_GROUPS, pack_core_list, require_die
 from .....common.index_scan_inputs import (
     CAND_POOL,
     SELECTION,
@@ -31,19 +31,11 @@ from .....common.index_scan_inputs import (
     scan_page_slice,
 )
 from .....common.index_traffic import track_transfers
+from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
 from .....common.topology import CORES_PER_DEVICE, scope_placement
-from .layout import (
-    LOCAL_CANDIDATES,
-    PREFIX,
-    SCORES,
-    align,
-    block_output_offset,
-    received_offset,
-    selected_offset,
-    summary_offset,
-    workspace_bytes,
-)
+from . import layout as L
+from .cache import PoolUpload, bind_cache, cache_operand, plan_cache
 
 DEVICE_IDS = (0, 1, 2, 3)
 
@@ -53,127 +45,138 @@ class RetrievalMode(Enum):
     C2 = "c2"
 
 
-def upload(worker, address, data):
-    payload = data if isinstance(data, bytes) else np.ascontiguousarray(data).tobytes()
-    host = worker.create_buffer(len(payload))
-    try:
-        host.host_view()[:] = payload
-        worker.copy_to(address, host)
-    finally:
-        worker.release_buffer(host)
-
-
 @dataclass
 class Deployment:
+    batch: object
+    cleanup: ExitStack
+    terminals: ExitStack
     task_args: tuple
-    publications: tuple
-    peer_bindings: tuple
     outputs: dict
     output_addresses: dict
     traffic_ranges: dict
     device_ids: tuple
     next_global_offset: int
+    frames: dict
+    arenas: dict
+    selection: dict
+    cache_sources: dict
+    pool_upload: PoolUpload | None
+    candidate_publication: object
+    fixed_writes: tuple
+    candidate_inputs: object
+    images: tuple
+    signature: tuple = field(init=False, repr=False)
+
+    def _signature(self):
+        return (
+            self.batch,
+            self.batch.worker,
+            self.device_ids,
+            self.fixed_writes,
+            self.images,
+            self.candidate_publication,
+            tuple(self.outputs.get("selection_fa", {}).items()),
+            tuple(self.output_addresses["candidate_blocks"].items()),
+            tuple(storage.arguments(args) for args in self.task_args),
+        )
+
+    def __post_init__(self):
+        self.signature = self._signature()
+
+    def validate(self, *, permit=None):
+        if self.pool_upload is not None:
+            raise ValueError("the persistent main pool is not initialized")
+        for image, revision in self.images:
+            image.require(self.batch.worker, revision)
+        if self.candidate_publication is not None:
+            if (
+                require_candidates(self.batch.worker, self.device_ids, self.candidate_inputs)
+                is not self.candidate_publication
+            ):
+                raise ValueError("Scan candidate source changed before submission")
+        if self.signature != self._signature():
+            raise ValueError("Scan changed its physical task operands")
+        storage.preflight(self.batch.worker, self.fixed_writes, permit=permit)
+        if permit is not None:
+            permit.expect(self.fixed_writes)
+
+
+@dataclass(frozen=True)
+class Projection:
+    """Post operands consumed in the same native graph as their writers."""
+
+    batch: object
+    layout: object
+    operands: dict
+
+    def validate(self, worker, inputs):
+        if self.batch.worker is not worker or inputs.get("query_rows") != 1:
+            raise ValueError("in-graph Scan requires its actual projection batch and one local row")
+        required = {(t, s) for t, rows in enumerate(self.layout.rows) for s, n in enumerate(rows) if n}
+        for name, shape, dtype in (
+            ("scan_q", (1, 2176), DataType.UINT8),
+            ("scan_weights", (1, 32), DataType.BFLOAT16),
+        ):
+            if set(inputs[name]) != required or set(self.operands[name]) != required:
+                raise ValueError(f"{name}: in-graph Scan requires exactly its active stripes")
+            for key, view in self.operands[name].items():
+                ep = inputs[name][key]
+                if (
+                    not isinstance(ep, Endpoint)
+                    or (view.child, view.core, view.device) != (ep.child, ep.core, ep.device_id)
+                    or view.nbytes != ep.nbytes
+                    or view.tensor != ep.tensor(shapes=shape, dtype=dtype)
+                    or not view.contiguous
+                    or view.address is None
+                ):
+                    raise ValueError(f"{name}: in-graph Scan lost the exact producer view at {key}")
+                self.batch.retain(view)
+
+
+@dataclass
+class ScanPlan:
+    worker: object
+    inputs: dict
+    device_ids: tuple
+    memories: tuple
+    workspace_offset: int
+    c1: bool
+    rescan: bool
+    live: list
+    initializers: list
+    selection_fa: dict
+    candidates: dict
+    split_table: np.ndarray
+    sources: dict
+    headers: dict
+    context: dict | None
+    slots: dict
+    projection: Projection | None = None
 
     @property
-    def counts(self):
-        return set().union(*(plan.counts for plan in self.publications))
+    def outputs(self):
+        return [
+            *(("selection_fa", e) for e in self.selection_fa.values()),
+            *(("candidate_blocks", e) for e in self.candidates.values()),
+        ]
 
-    def launch(self, orch, handles, config, *, dependencies=()):
-        ready = tuple(
-            item
-            for plan in self.publications
-            for item in plan.launch(orch, handles["exchange"], config, dependencies=dependencies)
-        )
-        tasks = [host_binding.invocation_args(args, (*dependencies, *ready)) for args in self.task_args]
-        return orch.submit_next_level_group(handles["scan"], tasks, config, workers=list(range(4)))
+    @property
+    def writes(self):
+        return [*self.initializers, *self.outputs]
+
+    def preflight(self, global_offset, *, replacing=False):
+        ranges = [storage.region(name, e.address, e.nbytes) for name, e in self.writes]
+        if self.initializers and not self.rescan:
+            offset = self.inputs.get("pool_offset", global_offset)
+            n = np.asarray(self.inputs["read_only_cache"]["pool"]).nbytes
+            ranges.append(storage.global_region("main pool", self.memories, self.device_ids, offset, n))
+        storage.preflight(self.worker, ranges, disjoint=True, replacing=replacing)
 
 
 def _scan_blocks(start, ratio):
     if ratio not in (1, 2) or type(start) is not int or not 0 <= start <= 131072 - 8:
         raise ValueError("LI expects a valid eight-token decode batch in the 128K context")
     return ((start + 8) // ratio + 7) // 8
-
-
-def scan_geometry(start, ratio):
-    return _geometry(_scan_blocks(start, ratio), ratio, rescan=False)
-
-
-def _geometry(blocks, ratio, *, rescan):
-    if rescan:
-        blocks = min(blocks, CAND_POOL - 1)
-    padded = 1 << (max(1, (blocks + 14) // 15) - 1).bit_length()
-    local_k = min(SELECTION - 1, padded * 8)
-    local_b = min(CAND_POOL - 1, padded) if ratio == 1 and not rescan else 0
-    capacity = max(8 * padded, min(blocks * 8, 15 * local_k), min(blocks, 15 * local_b), 128)
-    return padded, capacity, local_k, local_b
-
-
-def _validate_pages(inputs, split, combined, blocks):
-    names = ("split_k", "split_s") if combined is None else ("split_k", "split_s", "combined_k")
-    if "index_cache" in inputs:
-        cache = inputs["index_cache"]
-        shapes = {name: tuple(cache[name]["shape"]) for name in names}
-    else:
-        cache = inputs["read_only_cache"]
-        shapes = {name: np.asarray(cache[name]).shape for name in names}
-        if any(np.asarray(cache[name]).dtype != np.uint8 for name in shapes):
-            raise ValueError("index cache requires byte records")
-    if len(shapes["split_k"]) != 2 or shapes["split_k"][1] != 64 or shapes["split_s"] != (shapes["split_k"][0], 4):
-        raise ValueError("invalid split cache shape")
-    tables = [(split, shapes["split_k"][0] // 8)]
-    if combined is not None:
-        if len(shapes["combined_k"]) != 2 or shapes["combined_k"][1] != 544:
-            raise ValueError("invalid combined cache shape")
-        tables.append((combined, shapes["combined_k"][0]))
-    for values, rows in tables:
-        table = np.asarray(values)
-        if (
-            table.ndim != 1
-            or table.dtype.kind not in "ui"
-            or len(table) * 16 < blocks
-            or np.any(table < 0)
-            or np.any(table >= len(table))
-        ):
-            raise ValueError("invalid or short scan page table")
-        block = np.arange(blocks)
-        if np.any(16 * table[block // 16].astype("i8") + block % 16 >= rows):
-            raise ValueError("scan page table exceeds cache capacity")
-
-
-def _resident_pool_end(worker, main, pages, memories, device_ids, mode):
-    pool = main["pool"]
-    placement = pages["split_k"]["owner_placement"]
-    if (
-        set(placement) != set(range(8))
-        or len(set(placement.values())) != 8
-        or any(
-            pages[name]["owner_placement"] != placement
-            for name in ("split_s", "combined_k", "split_pages", "combined_pages")
-        )
-    ):
-        raise ValueError("index cache fields must share eight owner placements")
-    if mode is RetrievalMode.C1 and main["pages"]["owner_placement"] != placement:
-        raise ValueError("main and index cache must share the ordered eight-owner prefix")
-    start = pool["global_offset"]
-    shape = tuple(pool["shape"])
-    if (
-        pool["worker"] is not worker
-        or tuple(pool["device_ids"]) != device_ids
-        or pool["memory"] != "global"
-        or type(start) is not int
-        or start < 0
-        or len(shape) != 2
-        or shape[1] != 320
-        or shape[0] <= 0
-        or pool["nbytes"] != 320 * shape[0]
-    ):
-        raise ValueError("invalid main pool binding")
-    end = start + pool["nbytes"]
-    for memory, tensor in zip(memories, pool["home_tensors"], strict=True):
-        window = memory.get_base_addr(memory="global")
-        if end > window.nbytes or tensor != (window + start).tensor(shapes=shape, dtype=DataType.UINT8):
-            raise ValueError("main pool must bind the same home GM range on every child")
-    return end
 
 
 def _scan_placement(inputs, physical):
@@ -195,78 +198,6 @@ def _scan_placement(inputs, physical):
     return placement
 
 
-@dataclass
-class ScanPlan:
-    inputs: dict
-    mode: RetrievalMode
-    device_ids: tuple
-    memories: tuple
-    workspace_offset: int
-    live: list
-    writes: list
-    arenas: dict
-    selection_fa: dict
-    split_table: np.ndarray
-    sources: dict
-    headers: dict
-    context: dict | None
-    padded: int
-    capacity: int
-    local_k: int
-    local_b: int
-
-
-def _plan_cache(inputs, memories, device_ids, physical, workspace_offset, history_blocks):
-    """Use full history bounds for addressing even when only candidate blocks are scored."""
-    rescan = inputs.get("cand_pool") is not None
-    live, cache_writes = [], []
-    sources = {"split_k": {}, "split_s": {}}
-    if "index_cache" in inputs:
-        pages = inputs["index_cache"]
-        sp = pages["split_table"]
-        cp = None if rescan else pages["combined_table"]
-        for name in ("split_k", "split_s", "combined_k", "split_pages", "combined_pages"):
-            if name in pages:
-                live.extend(
-                    (f"index_cache.{name}[{owner}]", endpoint) for owner, endpoint in pages[name]["endpoints"].items()
-                )
-        if not rescan:
-            main = inputs["main_cache"]
-            live.extend((f"main_pages[{owner}]", endpoint) for owner, endpoint in main["pages"]["endpoints"].items())
-        for name in sources:
-            sources[name] = pages[name]["endpoints"]
-    else:
-        sp = inputs["history"][0]
-        cp = None if rescan else inputs["history"][1]
-        data = inputs["read_only_cache"]
-        fields = [
-            ("split_k", 0x1000000, np.asarray(data["split_k"]).nbytes),
-            ("split_s", 0x2000000, np.asarray(data["split_s"]).nbytes),
-        ]
-        if not rescan:
-            fields += [
-                ("combined_k", 0x2100000, np.asarray(data["combined_k"]).nbytes),
-                ("main_pages", 0x3000000, np.asarray(inputs["table"]).size * 4),
-                ("split_pages", 0x3001000, np.asarray(sp).size * 4),
-                ("combined_pages", 0x3002000, np.asarray(cp).size * 4),
-            ]
-        for owner in range(8):
-            child, core = divmod(physical[owner], CORES_PER_DEVICE)
-            for name, offset, size in fields:
-                endpoint = Endpoint(
-                    memories[child].get_base_addr(coreid=core) + workspace_offset + offset,
-                    size,
-                    child,
-                    core,
-                    device_ids[child],
-                )
-                if name in sources:
-                    sources[name][owner] = endpoint
-                cache_writes.append((f"initialize_{name}[{owner}]", endpoint))
-    _validate_pages(inputs, sp, cp, history_blocks)
-    return np.asarray(sp, "<u4"), sources, live, cache_writes
-
-
 def _candidate_headers(cand_pool, start, ratio):
     if cand_pool is None:
         return {}
@@ -274,7 +205,10 @@ def _candidate_headers(cand_pool, start, ratio):
         if set(cand_pool) != set(range(CORES)):
             raise ValueError("cand_pool requires a local header on each scan Core")
         return {}
-    headers = bind_id_rows("cand_pool", CAND_POOL, cand_pool, 3)
+    rows = tuple(np.asarray(row) for row in cand_pool)
+    if any(row.size and (row.dtype.kind not in "iu" or np.any(row < 0) or np.any(row > 0x7FFFFFFF)) for row in rows):
+        raise ValueError("invalid candidate block IDs")
+    headers = bind_id_rows("cand_pool", CAND_POOL, rows, 3)
     for token, group in enumerate(LI_GROUPS):
         row = headers[group[0]][0]
         if np.any(row[1 : 1 + row[0]] >= ((start + token + 1) // ratio + 7) // 8):
@@ -282,335 +216,560 @@ def _candidate_headers(cand_pool, start, ratio):
     return headers
 
 
-def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=DEVICE_IDS, workspace_offset=0):
-    """Plan Scan and its FA outputs before either Scan or Fetch writes to SRAM."""
+def _projected_placement(worker, inputs, physical, projection, c1):
+    if projection is None:
+        return _scan_placement(inputs, physical)
+    if c1 or inputs["ratio"] != 2 or inputs["start"] != projection.layout.start or "index_cache" not in inputs:
+        raise ValueError("in-graph Scan requires the planned C2 batch and cache")
+    projection.validate(worker, inputs)
+    placement = {(t, s): x for t, row in enumerate(projection.layout.sites) for s, x in enumerate(row)}
+    if set(placement.values()) != {divmod(i, CORES_PER_DEVICE) for i in range(CORES)}:
+        raise ValueError("in-graph Scan does not cover all physical Cores")
+    return placement
+
+
+def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=DEVICE_IDS, workspace_offset=0, projection=None):
     if not isinstance(mode, RetrievalMode):
         raise ValueError("retrieval requires an explicit C1 or C2 mode")
-    device_ids = tuple(device_ids)
-    memories = require_die(worker, device_ids)
+    if type(workspace_offset) is not int or workspace_offset < 0 or workspace_offset % 4:
+        raise ValueError("Scan page and header words need a nonnegative aligned base")
+    devices = tuple(device_ids)
+    memories = tuple(require_die(worker, devices))
     physical = scope_placement(inputs.get("scope_owners"))
-    placement = _scan_placement(inputs, physical)
     ratio, start = inputs["ratio"], inputs["start"]
-    history_blocks = _scan_blocks(start, ratio)
+    blocks = _scan_blocks(start, ratio)
     cand_pool = inputs.get("cand_pool")
     rescan = cand_pool is not None
-    if rescan and mode is not RetrievalMode.C1:
+    c1 = mode is RetrievalMode.C1
+    if rescan and not c1:
         raise ValueError("only C1 supports candidate rescoring")
+    require_candidates(worker, devices, inputs)
     headers = _candidate_headers(cand_pool, start, ratio)
-    padded, capacity, local_k, local_b = _geometry(history_blocks, ratio, rescan=rescan)
-    sp, sources, live, cache_writes = _plan_cache(
-        inputs, memories, device_ids, physical, workspace_offset, history_blocks
+    placement = _projected_placement(worker, inputs, physical, projection, c1)
+    sp, sources, live, cache_writes = plan_cache(
+        worker,
+        inputs,
+        memories,
+        devices,
+        physical,
+        workspace_offset,
+        blocks,
+        batch=None if projection is None else projection.batch,
     )
-    scan_writes = []
-    arenas, selection_fa = {}, {}
-    linked = "scan_q" in inputs
+    context = None if "scan_q" in inputs else scan_context(inputs)
     rows = inputs.get("query_rows", 1)
-    fields = [] if linked else [("query", 2176), ("weight", 64)]
-    fields.append(("split_pages", sp.nbytes))
-    if headers:
-        fields.append(("cand_pool", CAND_POOL * 4))
-    for token, group in enumerate(LI_GROUPS):
-        for stripe, owner in enumerate(group):
-            child, core = placement[token, stripe]
-            base = memories[child].get_base_addr(coreid=core) + workspace_offset
-            extent = received_offset if stripe else workspace_bytes
-            size = extent(padded, capacity, local_k, local_b)
-            publish_fa = mode is RetrievalMode.C1 and stripe < 10
-            if publish_fa:
-                size += align(SELECTION * 4)
-            arena = Endpoint(base, size, child, core, device_ids[child])
-            arenas[token, stripe] = arena
-            if publish_fa:
-                selection_fa[token, stripe // 5, stripe % 5] = arena.slice(size - align(SELECTION * 4), SELECTION * 4)
-            if isinstance(cand_pool, dict):
-                source = cand_pool[owner]
-                if (
-                    not isinstance(source, Endpoint)
-                    or source.nbytes != CAND_POOL * 4
-                    or (source.child, source.core) != (child, core)
-                ):
-                    raise ValueError("each scan requires a complete cand_pool header on its own Core")
-                live.append((f"cand_pool[{owner}]", source))
-            scan_writes.append((f"scan_workspace[{token},{stripe}]", arena))
-            cursor = arena.nbytes
-            if linked:
+    slots = {}
+    selection_fa, candidates = {}, {}
+    for t, group in enumerate(LI_GROUPS):
+        slots[t] = (
+            projection.layout.slots[t] if projection is not None else tuple(placement[t, s] for s in range(L.STRIPES))
+        )
+        for s, owner in enumerate(group):
+            child, core = placement[t, s]
+            if context is None and (projection is None or projection.layout.rows[t][s]):
                 for name, minimum in (("scan_q", rows * 2176), ("scan_weights", 64)):
-                    source = inputs[name][token, stripe]
+                    source = inputs[name][t, s]
                     if (
                         not isinstance(source, Endpoint)
-                        or (source.child, source.core, source.device_id) != (child, core, device_ids[child])
+                        or (source.child, source.core, source.device_id) != (child, core, devices[child])
                         or source.nbytes < minimum
                     ):
-                        raise ValueError("scan query/weight differs from complete actual source-owned Core SRAM")
+                        raise ValueError("scan query/weight differs from its projected Core")
                     if name == "scan_q":
                         bind_scan_query(source, rows)
-                    live.append((f"{name}[{token},{stripe}]", source))
-            for name, extent in fields:
-                scan_writes.append(
-                    (
-                        f"{name}[{token},{stripe}]",
-                        Endpoint(base + cursor, extent, child, core, device_ids[child]),
-                    )
-                )
-                cursor = align(cursor + extent)
-    host_binding.validate(memories, device_ids, live=live, writes=cache_writes + scan_writes)
-    host_binding.validate(memories, device_ids, live=cache_writes, writes=scan_writes)
-    return ScanPlan(
-        inputs=inputs,
-        mode=mode,
-        device_ids=device_ids,
-        memories=memories,
-        workspace_offset=workspace_offset,
-        live=live,
-        writes=cache_writes + scan_writes,
-        arenas=arenas,
-        selection_fa=selection_fa,
-        split_table=sp,
-        sources=sources,
-        headers=headers,
-        context=None if linked else scan_context(inputs),
-        padded=padded,
-        capacity=capacity,
-        local_k=local_k,
-        local_b=local_b,
+                    live.append((f"{name}[{owner}]", source))
+            if isinstance(cand_pool, dict):
+                src = cand_pool[owner]
+                if (
+                    not isinstance(src, Endpoint)
+                    or src.nbytes != CAND_POOL * 4
+                    or (src.child, src.core) != (child, core)
+                ):
+                    raise ValueError("each scan requires a complete cand_pool header on its own Core")
+                live.append((f"cand_pool[{owner}]", src))
+            if c1 and s < 10:
+                base = memories[child].get_base_addr(coreid=core) + workspace_offset
+                header = Endpoint(base + L.HEADER, 4 * SELECTION, child, core, devices[child])
+                selection_fa[t, s // 5, s % 5] = header
+                if ratio == 1 and not rescan and s == 0:
+                    candidate = Endpoint(base + 2304, 4 * CAND_POOL, child, core, devices[child])
+                    candidates[owner] = candidate
+    plan = ScanPlan(
+        worker,
+        inputs,
+        devices,
+        memories,
+        workspace_offset,
+        c1,
+        rescan,
+        live,
+        cache_writes,
+        selection_fa,
+        candidates,
+        sp,
+        sources,
+        headers,
+        context,
+        slots,
+        projection,
     )
+    host_binding.validate(memories, devices, live=cache_writes, writes=plan.outputs)
+    host_binding.validate(memories, devices, live=live, writes=plan.writes)
+    return plan
 
 
-def _bind_full_cache(worker, scan, global_offset):
-    inputs, device_ids = scan.inputs, scan.device_ids
-    memories, workspace_offset = scan.memories, scan.workspace_offset
-    source_owners = tuple(range(8))
-    if "index_cache" in inputs:
-        main, pages = inputs["main_cache"], inputs["index_cache"]
-        pool_end = _resident_pool_end(worker, main, pages, memories, device_ids, scan.mode)
-        global_offset = max(global_offset, (pool_end + 63) // 64 * 64)
+def _panel(frame, table):
+    f = frame.fragment
+    # The public score view observes the whole last physical block and its padded matrix.
+    rows = L.align(f.rows, 8) if frame.flags & L.OBSERVE else f.rows
+    staged = []
+    for offset in range(0, rows, 128):
+        start = 8 * f.first + offset
+        if (
+            frame.flags & L.LOCAL_CACHE
+            and not frame.flags & L.RESCAN
+            and offset + 128 <= rows
+            and int(table[start // 128]) + int(start % 128 != 0) == int(table[(start + 127) // 128])
+        ):
+            continue
+        staged.append(offset)
+    if staged:
+        frame.reserve("codes", 8192, 64)
+        frame.reserve("scales", 512)
+        if len(staged) == 1 and rows % 128 and not frame.flags & L.RESCAN:
+            frame.flags |= L.PREPADDED
+            frame.tail = rows % 128
+
+
+def _token_sites(plan, t, fragments, cache_sites, receivers, fixed_receivers):
+    slots = plan.slots[t]
+    if plan.projection is not None:
+        layout = plan.projection.layout
+        sites, merge = layout.sites[t], layout.merges[t]
+        if (
+            tuple(f.rows for f in fragments) != layout.rows[t]
+            or set(sites) != set(slots)
+            or merge not in sites
+            or cache_sites != layout.cache_sites
+        ):
+            raise ValueError("Scan and its in-graph producers disagree on the physical stripe plan")
+    elif plan.c1 or plan.inputs["ratio"] == 1:
+        sites, merge = slots, slots[0]
     else:
-        source_placement = {rank: (e.child, e.core) for rank, e in scan.sources["split_k"].items()}
-        data = inputs["read_only_cache"]
-        pool_offset = inputs.get("pool_offset", global_offset)
-        main = bind_main_cache(
-            worker,
-            data["pool"],
-            inputs["table"],
-            owners=source_owners,
-            offset=pool_offset,
-            page_offset=workspace_offset + 0x3000000,
-            device_ids=device_ids,
-            owner_placement=source_placement,
+        sites, merge = L.choose_sites(
+            slots,
+            fragments,
+            cache_sites,
+            pinned=plan.inputs.get("observe_scores")
+            or plan.inputs.get("scope_owners") is not None
+            or (plan.context is None and receivers is None),
+            receivers=receivers,
+            fixed_receivers=fixed_receivers,
         )
-        pages = bind_index_cache(
-            worker,
-            *inputs["history"][:2],
-            owners=source_owners,
-            offsets=dict(
-                split_k=workspace_offset + 0x1000000,
-                split_s=workspace_offset + 0x2000000,
-                combined_k=workspace_offset + 0x2100000,
-                split_pages=workspace_offset + 0x3001000,
-                combined_pages=workspace_offset + 0x3002000,
-            ),
-            initial=data,
-            device_ids=device_ids,
-            owner_placement=source_placement,
-        )
-        global_offset = max(global_offset, (pool_offset + main["pool"]["nbytes"] + 63) // 64 * 64)
-    outputs = cache_outputs(main, pages, page_tables=inputs.get("publish_pages", "cache_bindings" in inputs))
-    for name in ("split_k", "split_s", "combined_k"):
-        binding = pages[name]
-        if tuple(binding["owners"]) != source_owners:
-            raise ValueError("read-only index cache must retain ordered logical source owners0..7")
-        for logical in source_owners:
-            e = binding["endpoints"][logical]
-            if e.nbytes != int(np.prod(binding["shape"])) or binding["nbytes"] != e.nbytes:
-                raise ValueError("cache endpoint must retain the original full replica extent")
-            child, core = binding["owner_placement"][logical]
-            if (e.child, e.core, e.device_id) != (child, core, device_ids[child]):
-                raise ValueError("read-only index cache differs from its declared producer Endpoint")
-    return outputs, pages, global_offset
+    return sites, merge
 
 
-def bind_scan(worker, scan, *, global_offset=0):  # noqa: PLR0912,PLR0915
-    """Bind the preflighted scan. A supplied cand_pool only produces position IDs."""
-    if type(global_offset) is not int or global_offset < 0 or global_offset % 64:
-        raise ValueError("scan GM offset must be a nonnegative aligned byte offset")
-    inputs, device_ids, memories = scan.inputs, scan.device_ids, scan.memories
-    ratio, start = inputs["ratio"], inputs["start"]
-    cand_pool = inputs.get("cand_pool")
-    context, arenas, sp = scan.context, scan.arenas, scan.split_table
-    padded, capacity, local_k, local_b = scan.padded, scan.capacity, scan.local_k, scan.local_b
-    words = 2 + 2 * (local_k + local_b)
-    if cand_pool is None:
-        outputs, pages, global_offset = _bind_full_cache(worker, scan, global_offset)
-        sources_by_name = {name: pages[name]["endpoints"] for name in ("split_k", "split_s")}
+def _plan_token(plan, t, cache_sites, *, receivers, fixed_receivers):
+    inputs = plan.inputs
+    v = (inputs["start"] + t + 1) // inputs["ratio"]
+    slots = plan.slots[t]
+    fragments = L.partition(v, rescan=plan.rescan)
+    observe = bool(inputs.get("observe_scores"))
+    blocks = inputs["ratio"] == 1 and not plan.rescan
+    sites, merge = _token_sites(plan, t, fragments, cache_sites, receivers, fixed_receivers)
+    root = slots[0]
+    total = sum(f.take for f in fragments)
+    block_total = (v + 7) // 8 if blocks else 0
+    summaries = sum(f.take > 0 and x != merge for f, x in zip(fragments, sites, strict=True))
+    rows = plan.sources["split_k"][0].nbytes // 64
+    limit = _scan_blocks(inputs["start"], inputs["ratio"])
+    if plan.rescan:
+        limit = min(limit, CAND_POOL - 1)
+    score_count = max(16, 1 << (max(1, (limit + 14) // 15) - 1).bit_length()) * 8
+    for s, (f, x) in enumerate(zip(fragments, sites, strict=True)):
+        flags = (
+            L.ACTIVE * bool(f.rows)
+            | L.MERGE * (x == merge)
+            | L.ROOT * (x == root)
+            | L.C1 * plan.c1
+            | L.RESCAN * plan.rescan
+            | L.GATHER * bool(summaries)
+            | L.RETURN * (root != merge)
+            | L.LOCAL_CACHE * (x in cache_sites)
+            | L.OBSERVE * observe
+            | L.CANDIDATES * blocks
+        )
+        pages = (
+            slice(0, len(plan.split_table)) if plan.rescan else scan_page_slice(inputs["start"], inputs["ratio"], t, s)
+        )
+        frame = L.Frame(
+            t,
+            s,
+            flags,
+            v,
+            f,
+            sites,
+            merge,
+            root,
+            total,
+            pages.start,
+            pages.stop - pages.start if f.rows else 0,
+            rows,
+            f.end - f.first if blocks else 0,
+        )
+        full = flags & (L.ACTIVE | L.MERGE | L.ROOT | L.C1 | L.OBSERVE)
+        frame.reserve("meta", 128 if full else 16, 8)
+        if plan.c1:
+            if s < 10:
+                frame.reserve("header", 40 if s == 0 else 80, 8)
+            if s == 0 and blocks:
+                frame.reserve("block", 40, 8)
+        elif x == root:
+            frame.reserve("header", 4 * SELECTION, 4)
+            if blocks:
+                frame.reserve("block", 4 * CAND_POOL, 4)
+        elif x == merge:
+            frame.reserve("header", 4 * (1 + frame.count), 4)
+        if f.rows:
+            frame.reserve("cache", 80, 8)
+        score_rows = score_count if observe else f.rows
+        frame.reserve("maxima", 2 * frame.block_capacity, 2)
+        frame.reserve("indices", 4 * f.rows * plan.rescan, 4)
+        frame.reserve("scores", 2 * score_rows, 4 if plan.rescan else 2)
+        if f.rows:
+            if x != merge:
+                frame.reserve("ids", 4 * f.take, 4)
+                frame.reserve("values", 2 * f.take, 2)
+                frame.reserve("block_pairs", 6 * frame.block_capacity, 4)
+            _panel(frame, plan.split_table)
+        if x == merge:
+            frame.reserve("summaries", 40 * summaries, 8)
+            frame.reserve("return", 40 * (root != merge), 8)
+            frame.reserve("compact_ids", 4 * (total + block_total), 4)
+            frame.reserve("compact_scores", 2 * (total + block_total), 2)
+            if f.rows:
+                prefix = sum(part.take for part in fragments[:s])
+                frame.slots["ids"] = frame.offset("compact_ids") + 4 * prefix, 4 * f.take
+                frame.slots["values"] = frame.offset("compact_scores") + 2 * prefix, 2 * f.take
+        bound = max(f.rows, total if x == merge else 0, block_total if x == merge else 0)
+        frame.finish(bound)
+        yield frame
+
+
+def _operand(batch, e, *, write=False, shape=None, dtype=DataType.UINT8):
+    value = e.tensor(shapes=shape, dtype=dtype)
+    return batch.view(value, child=e.child, core=e.core, address=e.address if write else None)
+
+
+def _reserve_outputs(batch, plan):
+    for _, e in plan.outputs:
+        plan.memories[e.child].bind_input(e.tensor(), shape=(e.nbytes,), dtype=DataType.UINT8)
+        target = _operand(batch, e, write=True)
+        batch.runtime_write(target)
+        batch.retain(target)
+
+
+def _allocate(plan, cleanup, site, n):
+    child, core = site
+    memory = plan.memories[child]
+    alloc = memory.alloc_local((core,), shape=(n,), dtype=DataType.UINT8)
+    cleanup.callback(memory.free_local, alloc)
+    storage.allocated(plan.worker, alloc)
+    return Endpoint(alloc[0], n, child, core, plan.device_ids[child])
+
+
+def _inputs(batch, plan, cleanup, frame, local_pages, addresses):
+    t, s = frame.token, frame.stripe
+    owner = LI_GROUPS[t][s]
+    origin = plan.slots[t].index(frame.site)
+
+    def store(payload, dtype, shape):
+        ep = _allocate(plan, cleanup, frame.site, len(payload))
+        view = _operand(batch, ep, write=True, dtype=dtype, shape=shape)
+        batch.write(view, payload)
+        return ep, view.tensor
+
+    stride = 0
+    if plan.projection is not None:
+        operands = plan.projection.operands
+        weight = plan.inputs["scan_weights"][t, s]
+        q = operands["scan_q"][t, s].tensor
+        w = operands["scan_weights"][t, s].tensor
+    elif plan.context is None:
+        rows = plan.inputs.get("query_rows", 1)
+        query = plan.inputs["scan_q"][t, origin]
+        weight = plan.inputs["scan_weights"][t, origin]
+        stride = bind_scan_query(query, rows)
+        q = _operand(batch, query, shape=(rows, 2176)).tensor
+        w = _operand(batch, weight, shape=(1, 32), dtype=DataType.BFLOAT16).tensor
     else:
-        outputs = {}
-        sources_by_name = scan.sources
-        if "index_cache" not in inputs:
-            for name, replicas in sources_by_name.items():
-                payload = np.ascontiguousarray(inputs["read_only_cache"][name]).tobytes()
-                for endpoint in replicas.values():
-                    upload(worker, endpoint.address, payload)
-    if scan.selection_fa:
-        outputs["selection_fa"] = scan.selection_fa
-    peer_bindings = []
-    publications = []
-    for replicas in sources_by_name.values():
-        sources = tuple(replicas[rank] for rank in range(8))
-        peers, plan = exchange.prepare_publication(
-            worker,
-            sources,
-            memories,
-            consumer_devices=device_ids,
-            global_offset=global_offset,
-            device_ids=device_ids,
-            source_indices=tuple(
-                token for token, source in enumerate(sources) if source.device_id != arenas[token, 0].device_id
-            ),
+        weight, w = store(host_binding.encode_bf16(plan.context["weight"][t]), DataType.BFLOAT16, (1, 32))
+        addresses["scan_weights"][LI_GROUPS[t][origin]] = weight
+        q = (
+            store(plan.context["query"][t].tobytes(), DataType.UINT8, (1, 2176))[1]
+            if frame.fragment.rows
+            else weight.tensor()
         )
-        peer_bindings.append(peers)
-        publications.append(plan)
-        global_offset = plan.next_global_offset
-    task_args = []
-    addresses = {
-        name: {}
-        for name in (
-            "selected_positions",
-            "candidate_blocks",
-            "scan_weights",
-            "scan_scores",
-        )
-    }
+    if frame.page_count or plan.rescan:
+        start, n = (0, len(plan.split_table)) if plan.rescan else (frame.page_start, frame.page_count)
+        if frame.site in local_pages:
+            binding, rank = local_pages[frame.site]
+            pages = cache_operand(batch, binding, rank, first=start, words=n).tensor
+        else:
+            pages = store(plan.split_table[start : start + n].tobytes(), DataType.UINT32, (n,))[1]
+    else:
+        pages = weight.tensor(shapes=(1,), dtype=DataType.UINT32)
+    if plan.headers:
+        candidates = store(plan.headers[owner].tobytes(), DataType.INT32, (1, CAND_POOL))[1]
+    elif plan.rescan:
+        candidates = _operand(batch, plan.inputs["cand_pool"][owner], shape=(1, CAND_POOL), dtype=DataType.INT32).tensor
+    else:
+        candidates = weight.tensor(shapes=(1,), dtype=DataType.INT32)
+    return (q, w, pages, candidates), stride
+
+
+def _initialize(batch, frame, arena, stride):
+    def view(offset, n):
+        return _operand(batch, arena.slice(offset, n), write=True)
+
+    def runtime(start, n):
+        if n:
+            batch.runtime_write(view(start, n))
+
+    meta = np.asarray(frame.words(stride), "<u4")
+    batch.write(view(0, meta.nbytes), meta.tobytes())
+    for name, (start, n) in frame.slots.items():
+        if name in ("meta", "cache", "summaries", "return"):
+            continue
+        if name in ("ids", "values") and frame.flags & L.MERGE:
+            continue
+        if frame.flags & L.C1 and name in ("header", "block"):
+            continue
+        if name == "header" and not frame.flags & L.CANDIDATES:
+            live = (frame.count + 1) * 4
+            runtime(start, live)
+            if live < n:
+                batch.write(view(start + live, n - live), b"\xff" * (n - live))
+        elif name in ("codes", "scales") and frame.tail:
+            live = frame.tail * (64 if name == "codes" else 4)
+            runtime(start, live)
+            tail = view(start + live, n - live)
+            if name == "codes":
+                batch.zero(tail)
+            else:
+                batch.write(tail, b"\x7f" * tail.nbytes)
+        elif name == "scratch":
+            for offset, size in L.scratch_writes(frame):
+                runtime(start + offset, size)
+            if frame.flags & L.MERGE and not frame.flags & (L.C1 | L.CANDIDATES) and frame.count % 32:
+                first = L.sentinel_offset(frame.capacity) + 4 * frame.count
+                count = 32 - frame.count % 32
+                batch.write(view(start + first, 4 * count), np.full(count, 0x7FFFFFFF, "<i4").tobytes())
+        elif name == "scores" and frame.flags & L.OBSERVE:
+            live = 2 * L.align(frame.fragment.rows, 128)
+            runtime(start, live)
+            if live < n:
+                batch.zero(view(start + live, n - live))
+        else:
+            runtime(start, n)
+
+
+def _remote_packets(batch, t, token, merger, arenas):
+    packets = []
+    for other in token:
+        if other.stripe == merger or not other.fragment.rows:
+            continue
+        end = other.offset("values") + 2 * other.fragment.take
+        if other.block_capacity:
+            end = other.offset("block_pairs") + 6 * other.block_capacity
+        packet = arenas[t, other.stripe].slice(other.offset("ids"), end - other.offset("ids"))
+        packets.append(_operand(batch, packet, write=True))
+    return packets
+
+
+def _directories(batch, plan, frames, arenas, views, addresses):
+    selection = {}
+    actual = {}
+    replicas = {(v.child, v.core): rank for rank, v in views["split_k"].items()}
+    for t, group in enumerate(LI_GROUPS):
+        token = [frames[t, s] for s in range(L.STRIPES)]
+        root = token[0].sites.index(token[0].root)
+        merger = token[0].sites.index(token[0].merge)
+        if plan.c1:
+            header = plan.selection_fa[t, 0, 0]
+            if group[0] in plan.candidates:
+                addresses["candidate_blocks"][group[0]] = plan.candidates[group[0]]
+        else:
+            header = arenas[t, root].slice(token[root].offset("header"), 4 * SELECTION)
+            if token[root].flags & L.CANDIDATES:
+                addresses["candidate_blocks"][group[0]] = arenas[t, root].slice(
+                    token[root].offset("block"), 4 * CAND_POOL
+                )
+        addresses["selected_positions"][group[0]] = header
+        live = 4 * (token[0].count + 1)
+        selection[t] = {token[0].root: _operand(batch, header.slice(0, live), write=True)}
+        if root != merger:
+            src = arenas[t, merger].slice(token[merger].offset("header"), live)
+            selection[t][token[0].merge] = _operand(batch, src, write=True)
+        for x in token:
+            s = x.stripe
+            a = arenas[t, s]
+
+            def table(name, sources):
+                start, size = x.slots[name]
+                target = _operand(batch, a.slice(start, size), write=True)
+                prepare_sram_peers(batch, name=f"Scan.{name}[{t},{s}]", sources=sources, targets=(target,))
+
+            if x.fragment.rows:
+                rank = replicas.get(x.site, (30 * x.site[0] + x.site[1]) % 8)
+                ks = tuple(views[name][rank] for name in ("split_k", "split_s"))
+                table("cache", ks)
+                actual[t, s] = ks
+            if "summaries" in x.slots:
+                table("summaries", _remote_packets(batch, t, token, merger, arenas))
+            if "return" in x.slots:
+                table("return", [selection[t][x.root]])
+            if plan.c1 and s < 10:
+                local = plan.selection_fa[t, s // 5, s % 5]
+                out = [_operand(batch, local, write=True)]
+                if s:
+                    out.append(_operand(batch, header, write=True))
+                table("header", out)
+                if "block" in x.slots:
+                    table("block", [_operand(batch, plan.candidates[group[0]], write=True)])
+    return selection, actual
+
+
+def _collect_outputs(plan, outputs, addresses, frames, arenas):
+    for name, entries in addresses.items():
+        if entries:
+            if name in ("selected_positions", "candidate_blocks"):
+                outputs[name] = {owner: e.tensor(shapes=(1, e.nbytes)) for owner, e in entries.items()}
+            else:
+                outputs[name] = {
+                    owner: e.tensor(
+                        shapes=(1, 32) if name == "scan_weights" else (e.nbytes // 16, 8), dtype=DataType.BFLOAT16
+                    )
+                    for owner, e in entries.items()
+                }
+    summaries = []
+    counters = []
+    for key, frame in frames.items():
+        arena = arenas[key]
+        if frame.fragment.rows:
+            for field in ("ids", "values", "block_pairs"):
+                if field in frame.slots:
+                    summaries.append(arena.slice(*frame.slots[field]))
+        if frame.capacity:
+            counters.append(arena.slice(frame.offset("scratch") + L.counter_offset(frame.capacity), 4))
+    ranges = track_transfers(
+        **{name: tuple(plan.sources[name].values()) for name in ("split_k", "split_s")},
+        scan_summary=summaries,
+        local_candidates=counters,
+        selected_positions=tuple(addresses["selected_positions"].values()),
+    )
+    if "combined_k" in outputs:
+        ranges.update(track_transfers(combined_k=tuple(outputs["combined_k"]["endpoints"].values())))
+    return ranges
+
+
+def _arguments(arenas, fields):
+    tasks = []
     for child in range(4):
         task = TaskArgs()
         cores = []
-        for token in range(8):
-            if arenas[token, 0].child != child:
+        for key, a in arenas.items():
+            if child != a.child:
                 continue
-            for stripe in range(15):
-                arena = arenas[token, stripe]
-                cores.append(arena.core)
-                owner = LI_GROUPS[token][stripe]
-                cursor = arena.nbytes
-
-                def alloc(data, dtype, shape=None):
-                    nonlocal cursor
-                    payload = data if isinstance(data, bytes) else np.ascontiguousarray(data).tobytes()
-                    address = arena.address + cursor
-                    cursor = align(cursor + len(payload))
-                    upload(worker, address, payload)
-                    shape = (len(payload),) if shape is None else shape
-                    return address.tensor(shapes=shape, dtype=dtype), Endpoint(
-                        address, len(payload), child, arena.core, device_ids[child]
-                    )
-
-                query_stride = 0
-                if context is None:
-                    query_source = inputs["scan_q"][token, stripe]
-                    weight_source = inputs["scan_weights"][token, stripe]
-                    rows = inputs.get("query_rows", 1)
-                    query_stride = bind_scan_query(query_source, rows)
-                    query = query_source.address.tensor(shapes=(rows, 2176), dtype=DataType.UINT8)
-                    weight = weight_source.address.tensor(shapes=(1, 32), dtype=DataType.BFLOAT16)
-                else:
-                    query, _ = alloc(context["query"][token], DataType.UINT8, (1, 2176))
-                    weight, weight_endpoint = alloc(
-                        encode_bf16(context["weight"][token]),
-                        DataType.BFLOAT16,
-                        (1, 32),
-                    )
-                    addresses["scan_weights"][owner] = weight_endpoint
-                if cand_pool is None:
-                    # The kernel indexes by absolute page ID. Populate only this stripe's interval.
-                    page_range = scan_page_slice(start, ratio, token, stripe)
-                    table = arena.address + cursor
-                    if page_range.start < page_range.stop:
-                        upload(worker, table + 4 * page_range.start, sp[page_range])
-                    split_pages = table.tensor(shapes=(len(sp),), dtype=DataType.UINT32)
-                else:
-                    # Noncontiguous candidate blocks can address any visible page.
-                    split_pages, _ = alloc(sp, DataType.UINT32, sp.shape)
-                # The full scan never reads the candidate slot. Reuse a local input view.
-                candidates = split_pages
-                if scan.headers:
-                    candidates, _ = alloc(scan.headers[owner], DataType.INT32, (1, CAND_POOL))
-                elif cand_pool is not None:
-                    candidates = cand_pool[owner].tensor(shapes=(1, CAND_POOL), dtype=DataType.INT32)
-                metadata = np.zeros(64, "<u8")
-                metadata[:13] = (
-                    start,
-                    ratio,
-                    len(sp),
-                    padded,
-                    local_k,
-                    local_b,
-                    token,
-                    stripe,
-                    query_stride,
-                    capacity,
-                    device_ids[child],
-                    scan.mode is RetrievalMode.C1,
-                    cand_pool is not None,
-                )
-                metadata[16:31] = [arenas[token, s].address.base + summary_offset(padded, capacity) for s in range(15)]
-                upload(worker, arena.address, metadata)
-                upload(
-                    worker,
-                    arena.address + PREFIX,
-                    np.arange(16, dtype="<u4") * words * 4,
-                )
-                task.add_tensor(arena.tensor(), TensorArgType.INOUT)
-                for value in (query, weight, split_pages, candidates):
-                    task.add_tensor(value, TensorArgType.INPUT)
-                addresses["scan_scores"][owner] = arena.slice(SCORES, max(16, padded) * 8 * 2)
-                if stripe == 0:
-                    addresses["selected_positions"][owner] = arena.slice(
-                        selected_offset(padded, capacity, local_k, local_b), SELECTION * 4
-                    )
-                    if local_b:
-                        addresses["candidate_blocks"][owner] = arena.slice(
-                            block_output_offset(padded, capacity, local_k, local_b),
-                            CAND_POOL * 4,
-                        )
-        for value in (
-            peer_bindings[0].endpoints[child],
-            peer_bindings[1].endpoints[child],
-            peer_bindings[0].transport[child],
-            peer_bindings[1].transport[child],
-        ):
-            task.add_tensor(value, TensorArgType.INPUT)
-        for word in host_binding.pack_cores(cores):
+            cores.append(a.core)
+            task.add_tensor(a.tensor(), TensorArgType.INOUT)
+            for value in fields[key]:
+                task.add_tensor(value, TensorArgType.INPUT)
+        if sorted(cores) != list(range(30)):
+            raise ValueError("Scan must cover each physical Core once")
+        for word in pack_core_list(cores):
             task.add_scalar(word)
-        task_args.append(task)
-    for name, binding in addresses.items():
-        if binding and (name != "scan_scores" or inputs.get("observe_scores")):
-            shape = (1, SELECTION * 4) if name == "selected_positions" and cand_pool is not None else None
-            outputs[name] = {owner: e.tensor(shapes=shape) for owner, e in binding.items()}
-    traffic_ranges = {}
-    if cand_pool is None:
-        traffic_ranges = track_transfers(
-            **{name: tuple(pages[name]["endpoints"].values()) for name in ("split_k", "split_s", "combined_k")},
-            local_candidates=tuple(arena.slice(LOCAL_CANDIDATES, 4) for arena in arenas.values()),
-            scan_summary=tuple(arena.slice(summary_offset(padded, capacity), 4 * words) for arena in arenas.values()),
-            selected_positions=tuple(
-                arenas[t, 0].slice(selected_offset(padded, capacity, local_k, local_b), 1025 * 4) for t in range(8)
-            ),
-        )
-    return Deployment(
-        tuple(task_args),
-        tuple(publications),
-        tuple(peer_bindings),
+        tasks.append(task)
+    return tuple(tasks)
+
+
+def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_receivers=False):
+    """Bind every argument and future output in the caller's initialization transaction."""
+    if batch.worker is not plan.worker:
+        raise ValueError("Scan plan belongs to another Worker")
+    if type(global_offset) is not int or global_offset < 0 or global_offset % 64:
+        raise ValueError("scan GM offset must be a nonnegative aligned byte offset")
+    cleanup = ExitStack()
+    terminals = ExitStack()
+    cleanup.callback(terminals.close)
+    batch.callback(cleanup.close)
+    publication = require_candidates(batch.worker, plan.device_ids, plan.inputs)
+    plan.preflight(global_offset)
+    fixed_writes = tuple(storage.region(name, ep.address, ep.nbytes) for name, ep in plan.outputs)
+    _reserve_outputs(batch, plan)
+    if plan.projection is None:
+        for _, e in plan.live:
+            _operand(batch, e)
+    elif plan.projection.batch is not batch:
+        raise ValueError("Scan cannot take an in-graph projection from a different batch")
+    outputs, views, local_pages, global_offset, upload, images = bind_cache(batch, plan, global_offset)
+    if plan.projection is not None:
+        if len(images) != 2 or any(image.staged is not batch for image in images) or upload is not None:
+            raise ValueError("Scan needs both in-graph caches from the current batch")
+        # The cache writer publishes both images after successful initialization
+        # and owns them through the terminal wait, including any replay.
+        images = ()
+    if plan.c1:
+        outputs["selection_fa"] = plan.selection_fa
+    addresses = {key: {} for key in ("selected_positions", "candidate_blocks", "scan_weights", "scan_scores")}
+    frames, arenas, fields = {}, {}, {}
+    cache_sites = {(v.child, v.core) for v in views["split_k"].values()}
+    for t in range(8):
+        receiver = None if receivers is None else receivers[t]
+        for x in _plan_token(plan, t, cache_sites, receivers=receiver, fixed_receivers=fixed_receivers):
+            key = t, x.stripe
+            empty = plan.projection is not None and not x.fragment.rows
+            if not empty:
+                inputs, stride = _inputs(batch, plan, cleanup, x, local_pages, addresses)
+            owner = terminals if x.flags & L.ROOT and not plan.c1 else cleanup
+            a = _allocate(plan, owner, x.site, x.length)
+            if empty:
+                # No query, weight, page or candidate is read by this participant.
+                # Point the four unused slots at its initialized local control word.
+                inputs = tuple(
+                    a.tensor(shapes=(1,), dtype=kind)
+                    for kind in (DataType.UINT8, DataType.BFLOAT16, DataType.UINT32, DataType.INT32)
+                )
+                stride = 0
+            x.locate_scratch(a.address.base)
+            _initialize(batch, x, a, stride)
+            frames[key], arenas[key] = x, a
+            fields[key] = inputs
+            if x.flags & L.OBSERVE:
+                start, n = x.slots["scores"]
+                addresses["scan_scores"][LI_GROUPS[t][x.stripe]] = a.slice(start, n)
+    selection, actual = _directories(batch, plan, frames, arenas, views, addresses)
+    ranges = _collect_outputs(plan, outputs, addresses, frames, arenas)
+    bound = Deployment(
+        batch,
+        cleanup,
+        terminals,
+        _arguments(arenas, fields),
         outputs,
         addresses,
-        traffic_ranges,
-        device_ids,
+        ranges,
+        plan.device_ids,
         global_offset,
+        frames,
+        arenas,
+        selection,
+        actual,
+        upload,
+        publication,
+        fixed_writes,
+        plan.inputs if publication is not None else None,
+        tuple((image, image.revision) for image in images),
     )
-
-
-def deploy(worker, inputs, *, mode: RetrievalMode, device_ids=DEVICE_IDS, workspace_offset=0, global_offset=0):
-    plan = plan_scan(worker, inputs, mode=mode, device_ids=device_ids, workspace_offset=workspace_offset)
-    return bind_scan(worker, plan, global_offset=global_offset)
-
-
-prepare_standalone = deploy
-bind_resident = deploy
+    if images:
+        storage.activate_batch(batch, images)
+    return bound

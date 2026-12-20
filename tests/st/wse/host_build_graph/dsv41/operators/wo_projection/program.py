@@ -80,6 +80,10 @@ def prepare(worker, inputs, *, device_ids=(0, 1, 2, 3), placement=None, pending=
 def arguments(binding, *, group_id):
     if type(group_id) is not int or group_id not in range(8):
         raise ValueError("WO projection requires its 80-owner Group ID")
+    if len(binding["projections"]) != 80 or sorted(r for r in binding["projections"] if r is not None) != list(
+        range(64)
+    ):
+        raise ValueError("WO requires each ordered projection shard exactly once")
     result = []
     for child in range(4):
         args = TaskArgs()
@@ -87,15 +91,25 @@ def arguments(binding, *, group_id):
             args.add_tensor(tensor, TensorArgType.INOUT)
         for tensor in binding["tables"][child::4]:
             args.add_tensor(tensor, TensorArgType.INPUT)
-        for fields in binding["operands"][child::4]:
+        mask, ranks = 0, []
+        for block, (rank, fields) in enumerate(
+            zip(binding["projections"][child::4], binding["operands"][child::4], strict=True)
+        ):
+            if (rank is None) != (fields is None):
+                raise ValueError("WO projection and operand roles differ")
+            if rank is None:
+                continue
+            mask |= 1 << block
+            ranks.append(rank)
             for tensor in fields:
                 args.add_tensor(tensor, TensorArgType.INPUT)
+        if len(ranks) != 16 or mask >> 20:
+            raise ValueError("WO requires sixteen projection Blocks per Device")
         for value in (child, *binding["device_ids"], group_id):
             args.add_scalar(value)
-        ranks = binding["projections"][child::4]
         for start in (0, 8):
             args.add_scalar(sum(rank << (6 * i) for i, rank in enumerate(ranks[start : start + 8])))
-        args.add_scalar(int(binding["exchange"]))
+        args.add_scalar((mask << 1) | int(binding["exchange"]))
         for row in binding["cores"]:
             for word in pack_core_list(row):
                 args.add_scalar(word)

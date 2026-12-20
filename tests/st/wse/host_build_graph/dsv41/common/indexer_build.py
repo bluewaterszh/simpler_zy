@@ -41,3 +41,16 @@ def add_qw(platform="wsesim", *, with_k=False, build_dir, pto_isa_root=None, k_p
         else None,
         exchange_program.build(platform, build_dir=build_dir / "exchange", pto_isa_root=pto_isa_root),
     )
+
+
+def qw_children(platform="wsesim", *, build_dir, pto_isa_root=None):
+    from .indexer_qw import QW_IDS  # noqa: PLC0415
+
+    root = Path(build_dir)
+    return [
+        (QW_IDS["q"], q_program.build_core(platform, build_dir=root / "q", pto_isa_root=pto_isa_root)),
+        (
+            QW_IDS["weights"],
+            weights_program.build_core(platform, build_dir=root / "weights", pto_isa_root=pto_isa_root),
+        ),
+    ]

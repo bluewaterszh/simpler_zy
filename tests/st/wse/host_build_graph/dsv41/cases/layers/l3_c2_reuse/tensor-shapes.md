@@ -32,9 +32,16 @@ padding come from the original golden rather than reduced diagnostic cases.
 
 L3 builds its own Q and updates its own window. Its selected I32[513]
 headers, compressed pool and page table all come from the same verified
-L2 run. A missing or rejected predecessor stops input preparation; no
-replacement fixture or independently computed IDs are generated. The
-native resident interface retains the producer storage and waits for its
-actual completion before child memory access. File-backed native handoffs
-use `native-layer.json`; the raw verifier's `execution.json` stays a
-separate format and validation path.
+L2 run. A missing or rejected predecessor stops input preparation.
+For resident inputs the L2 exporter records the successful invocation,
+its final wait and its full accepted manifest. The reader verifies the
+single active lease and waits for that same completion before accessing
+child memory. It checks the eight complete root allocations against the
+fixed 11 MiB stage. Those allocations, all four original page copies and
+the shared pool remain reserved until the Fetch and attention group
+finishes. A confirmed failure before that point returns the lease to its
+holder. Unconfirmed retirement keeps it isolated until Worker teardown.
+A busy or released lease cannot be borrowed again.
+
+File-backed native handoffs use `native-layer.json`. The raw verifier's
+`execution.json` has its own validation path.

@@ -10,6 +10,7 @@
 """Original whole-operator cases with native resident ownership and reuse checks."""
 
 import json
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -19,16 +20,22 @@ from simpler.task_interface import CallConfig, DataType
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_search import dequant
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16, bf16_fma
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.retrieval import ordered_ids, rounding_recheck_sample
-from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_groups
+from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
+    check_cache_readers,
+    check_groups,
+    scan_roles,
+)
+from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache
 from tests.st.wse.host_build_graph.dsv41.common.deployment import COLUMNS, CORES, FA_GROUPS, LI_GROUPS, RETICLES, ROWS
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import same_span
 from tests.st.wse.host_build_graph.dsv41.common.index_scan_inputs import SELECTION
 from tests.st.wse.host_build_graph.dsv41.common.sparse_attn.fetch import build_program as build_fetch
+from tests.st.wse.host_build_graph.dsv41.common.sparse_attn.fetch import fetch_attention
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.layers.l24_c1_reindex.kernels.orchestration.deploy import (
     bind_indexed_attention,
 )
-from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import build_program
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import build_program, launch_into
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from . import application
@@ -114,6 +121,158 @@ def split_scan_inputs(inputs, *, shift_pages):
     )
 
 
+def _joint_preflight(worker, inputs, devices, monkeypatch, reject_write):
+    offsets = dict(
+        split_k=72 << 20, split_s=73 << 20, combined_k=74 << 20, split_pages=75 << 20, combined_pages=76 << 20
+    )
+    pool = bind_index_cache(
+        worker,
+        inputs["history"][0],
+        inputs["combined_pages"],
+        owners=range(8),
+        owner_placement={i: (0, i) for i in range(8)},
+        offsets=offsets,
+        device_ids=devices,
+        initial=dict(inputs["read_only_cache"], combined_k=inputs["combined"]),
+    )
+    words = pool["split_table"]
+    old = read(worker, pool["split_pages"]["addresses"][0], words.shape, "<u4")
+    assert len(words) > 1 and not np.array_equal(words, np.roll(words, 1))
+    base = set(worker._fixed_allocations)
+    with monkeypatch.context() as guard:
+        guard.setattr(worker, "copy_to", reject_write)
+        original = pool["split_k"]
+        other_worker = dict(original, image=replace(original["image"], worker=object()))
+        for bad, diagnostic in (
+            (dict(pool, split_k=other_worker), "another Worker"),
+            (dict(pool, split_table=np.roll(words, 1)), "page table"),
+        ):
+            with pytest.raises(ValueError, match=diagnostic):
+                bind_indexed_attention(worker, dict(inputs, index_cache=bad), device_ids=devices)
+            assert set(worker._fixed_allocations) == base
+    # A new, legitimate initializer on this same Worker supersedes the old
+    # image even though all addresses, logical owners and pages are identical.
+    original_pool = pool
+    altered = dict(inputs["read_only_cache"], combined_k=inputs["combined"])
+    altered["split_k"] = altered["split_k"].copy()
+    altered["split_k"][23, 15] ^= np.uint8(1)
+    pool = bind_index_cache(
+        worker,
+        inputs["history"][0],
+        inputs["combined_pages"],
+        owners=range(8),
+        owner_placement={i: (0, i) for i in range(8)},
+        offsets=offsets,
+        device_ids=devices,
+        initial=altered,
+    )
+    with monkeypatch.context() as guard:
+        guard.setattr(worker, "copy_to", reject_write)
+        with pytest.raises(ValueError, match="generation"):
+            bind_indexed_attention(worker, dict(inputs, index_cache=original_pool), device_ids=devices)
+        assert set(worker._fixed_allocations) == base
+    replacement, _ = bind_indexed_attention(worker, dict(inputs, index_cache=pool), device_ids=devices)
+    replacement.batch.close()
+    assert set(worker._fixed_allocations) == base
+    pool = bind_index_cache(
+        worker,
+        inputs["history"][0],
+        inputs["combined_pages"],
+        owners=range(8),
+        owner_placement={i: (0, i) for i in range(8)},
+        offsets=offsets,
+        device_ids=devices,
+        initial=dict(inputs["read_only_cache"], combined_k=inputs["combined"]),
+    )
+    upload = worker.copy_to
+    gm = worker.device_memory(worker_id=0).get_base_addr(memory="global")
+    for failure in ("pool", "workspace"):
+        wrote_pool = []
+
+        def interrupt(dst, src, **kwargs):
+            if dst.identity == gm.identity:
+                if failure == "pool":
+                    raise OSError("injected Fetch pool")
+                wrote_pool.append(dst.base)
+            elif wrote_pool:
+                raise OSError("injected Fetch workspace")
+            return upload(dst, src, **kwargs)
+
+        with monkeypatch.context() as guard:
+            guard.setattr(worker, "copy_to", interrupt)
+            with pytest.raises(OSError, match=f"injected Fetch {failure}"):
+                bind_indexed_attention(worker, dict(inputs, index_cache=pool), device_ids=devices)
+        assert set(worker._fixed_allocations) == base
+    np.testing.assert_array_equal(read(worker, pool["split_pages"]["addresses"][0], words.shape, "<u4"), old)
+    scan, bound = bind_indexed_attention(worker, dict(inputs, index_cache=pool), device_ids=devices)
+    assert bound.pending is None
+    scan.batch.close()
+    assert set(worker._fixed_allocations) == base
+
+
+def _rescan(worker, deployment, fetch, launch, inputs):
+    assert len(deployment.fixed_writes) == 80
+    deployment.validate()
+    fetch.validate()
+    deployment.batch.launch(worker, launch).wait(timeout=1800)
+    roles = scan_roles(worker, deployment)
+    assert roles["launched_scan_cores_per_device"] == [30] * 4
+    _check_summaries(roles["scan_roles"], inputs["cand_pool"], inputs["start"], inputs["ratio"])
+    regions = {
+        source.base: (source.address, source.nbytes) for pair in deployment.cache_sources.values() for source in pair
+    }
+    assert len(regions) == 16
+    check_cache_readers(worker, regions.values())
+    return roles
+
+
+def _check_summaries(roles, headers, start, ratio):
+    for token, ids in enumerate(headers):
+        visible = (start + token + 1) // ratio
+        members = sorted((r for r in roles if r["token"] == token), key=lambda r: r["stripe"])
+        counts = [0] * 15
+        for i, block in enumerate(ids):
+            counts[((i + 1) * 15 - 1) // len(ids)] += min(8, visible - 8 * int(block))
+        assert [r["rows"] for r in members] == counts
+        assert [r["summary_sender"] for r in members] == [False, *map(bool, counts[1:])]
+        assert [r["summary_receiver"] for r in members] == [any(counts[1:]), *([False] * 14)]
+        assert members[0]["summary_received_bytes"] == sum(6 * min(512, n) for n in counts[1:])
+        assert members[0]["summary_entries"] == (14 if visible else 0)
+        assert all(r["gather_barrier"] == bool(visible) and r["selection_barrier"] for r in members)
+        assert sum(r["selection_bytes"] for r in members) == 9 * 2052
+
+
+def _reject_aliases(worker, deployment, fetch, records, inputs, devices, monkeypatch, reject_write):
+    # Scan cannot overwrite a live page while publishing a C1 selection.
+    pages = {key: fields["pages"] for key, fields in fetch.endpoints.items()}
+    metadata = deployment.arenas[0, 0].slice(0, 128)
+    pages[0, 0, 0] = metadata.slice(0, pages[0, 0, 0].nbytes)
+    control = read(worker, metadata.address, (32,), "<u4")
+    with monkeypatch.context() as guard:
+        guard.setattr(worker, "copy_to", reject_write)
+        with pytest.raises(ValueError, match="overlaps writable"):
+            fetch_attention(
+                worker,
+                dict(inputs, page_bindings=pages, page_count=len(inputs["table"])),
+                deployment.outputs["selection_fa"],
+                device_ids=devices,
+                extra_writes=(("Scan metadata", metadata),),
+            )
+    np.testing.assert_array_equal(read(worker, metadata.address, (32,), "<u4"), control)
+    arena = records[0].address
+    pages[0, 0, 0] = Endpoint(arena, pages[0, 0, 0].nbytes, 0, 0, devices[0])
+    original = read(worker, arena, (1,), "<u4")
+    with pytest.raises(ValueError, match="overlaps writable"):
+        bind_indexed_attention(
+            worker,
+            dict(inputs, start=inputs["start"] + 1, page_bindings=pages, page_count=len(inputs["table"])),
+            device_ids=devices,
+        )
+    np.testing.assert_array_equal(read(worker, arena, (1,), "<u4"), original)
+    deployment.validate()
+    fetch.validate()
+
+
 @pytest.mark.parametrize(
     "case, remap",
     [pytest.param(name, False, id=name) for name in application.cases]
@@ -148,6 +307,8 @@ def test_c1_reindex_fa(request, case, remap, tmp_path, st_platform, st_device_id
         def run(inputs):
             inputs = split_scan_inputs(inputs, shift_pages=case == "history_128k")
             split = inputs["read_only_cache"]
+            if case == "history_513" and not remap:
+                _joint_preflight(worker, inputs, devices, monkeypatch, reject_write)
             if case == "fixed_batch" and not remap:
                 with monkeypatch.context() as guard:
                     guard.setattr(worker, "copy_to", reject_write)
@@ -178,7 +339,7 @@ def test_c1_reindex_fa(request, case, remap, tmp_path, st_platform, st_device_id
             header_bytes = SELECTION * np.dtype("<i4").itemsize
             for owner, endpoint in records.items():
                 assert selected[owner] == endpoint.tensor(shapes=(1, header_bytes), dtype=DataType.UINT8)
-            handles = program.register(worker, deployment)
+            handle = worker.register(program)
             fetch_handles = fetch_program.register(worker, fetch)
             previous = None
             for generation in range(2):
@@ -187,10 +348,11 @@ def test_c1_reindex_fa(request, case, remap, tmp_path, st_platform, st_device_id
                 config.output_prefix = str(tmp_path / f"run_{generation}")
 
                 def launch(orch, _args, _config):
-                    ready = deployment.launch(orch, handles, config)
+                    ready = launch_into(orch, handle, deployment, config)
                     fetch.launch(orch, fetch_handles, config, dependencies=(ready,))
 
-                worker.submit(launch).wait(timeout=1800)
+                roles = _rescan(worker, deployment, fetch, launch, inputs)
+                (tmp_path / f"scan_roles_{generation}.json").write_text(json.dumps(roles, indent=2) + "\n")
                 attention = {}
                 for group, endpoint in zip(FA_GROUPS, fetch.output_endpoints, strict=True):
                     bits = read(worker, endpoint.address, (32, 512), "<u2")
@@ -215,22 +377,12 @@ def test_c1_reindex_fa(request, case, remap, tmp_path, st_platform, st_device_id
                         for owner, value in fields.items():
                             np.testing.assert_array_equal(value, previous[name][owner])
                 previous = views.copy()
+            worker.unregister(handle)
+            worker.unregister(fetch_handles["attention"])
+            worker.unregister(fetch_handles["fetch"])
             if case == "fixed_batch" and not remap:
-                # A resident page may not overlap the Scan metadata, even before the first task starts.
-                pages = {key: fields["pages"] for key, fields in fetch.endpoints.items()}
-                arena = (
-                    worker.device_memory(worker_id=0).get_base_addr(coreid=0)
-                    + deployment.task_args[0].tensor(0).byte_offset
-                )
-                pages[0, 0, 0] = Endpoint(arena, pages[0, 0, 0].nbytes, 0, 0, devices[0])
-                original = read(worker, arena, (1,), "<u4")
-                with pytest.raises(ValueError, match="overlaps writable"):
-                    bind_indexed_attention(
-                        worker,
-                        dict(inputs, start=inputs["start"] + 1, page_bindings=pages, page_count=len(inputs["table"])),
-                        device_ids=devices,
-                    )
-                np.testing.assert_array_equal(read(worker, arena, (1,), "<u4"), original)
+                _reject_aliases(worker, deployment, fetch, records, inputs, devices, monkeypatch, reject_write)
+            deployment.batch.close()
             return views
 
         checks = []

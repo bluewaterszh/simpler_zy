@@ -34,7 +34,10 @@ def _frame(worker, arena, role):
 def verify_tables(worker, deployment):
     """Check all active table bytes against the ordered producer allocations."""
     expected = [None] * 64
+    assert len(deployment["projections"]) == 80
     for slot, rank in enumerate(deployment["projections"]):
+        if rank is None:
+            continue
         child, core = deployment["placement"][slot]
         base = deployment["windows"][child][slot // 4] + 1024
         expected[rank] = (base.base, 0, 163840, deployment["device_ids"][child], core, 1, 0)
@@ -65,7 +68,10 @@ def check(worker, deployment, arguments, *, producer=None, records=None):
             scalars = record["scalars"]
             tags = [t["tag"] for t in record["tensors"]]
         assert tags == [TensorArgType.INOUT.value] * 20 + [TensorArgType.INPUT.value] * 116
-        assert scalars[8] == int(deployment["exchange"])
+        mask = scalars[8] >> 1
+        assert scalars[8] & 1 == int(deployment["exchange"])
+        assert not mask >> 20 and mask.bit_count() == 16
+        assert not (scalars[6] | scalars[7]) >> 48
         assert scalars[:5] == [child, *devices] and len(scalars) == 21
         for block in range(20):
             slot = 4 * block + child
@@ -79,17 +85,19 @@ def check(worker, deployment, arguments, *, producer=None, records=None):
             accesses.append(Access("table", slot, executing, table, "scalar", "read"))
             layout = dict(out=(0, 1024), table=(table.offset, table.nbytes))
             required = dict(out=1024, table=2560)
-            if block >= 16:
+            if not mask & (1 << block):
+                assert deployment["projections"][slot] is None and deployment["operands"][slot] is None
                 _frame(worker, arena, "reduction").check(layout, required)
                 continue
-            rank = (scalars[6 + block // 8] >> (6 * (block % 8))) & 63
+            selected = (mask & ((1 << block) - 1)).bit_count()
+            rank = (scalars[6 + selected // 8] >> (6 * (selected % 8))) & 63
             assert rank == deployment["projections"][slot]
             projections.append(rank)
             layout["partial"] = (1024, 163840)
             required["partial"] = 163840
             accesses.append(Access("partial", rank, executing, arena, "TSTORE", "write"))
             for index, (name, shape) in enumerate(SHAPES.items()):
-                source = fields[40 + 6 * block + index]
+                source = fields[40 + 6 * selected + index]
                 assert source.shape == shape and source.strides == (shape[1], 1)
                 size = shape[0] * shape[1]
                 assert source.nbytes == size
@@ -116,6 +124,11 @@ def check(worker, deployment, arguments, *, producer=None, records=None):
                 accesses.append(Access(name, rank, executing, source, "TLOAD", "read"))
             _frame(worker, arena, "projection").check(layout, required)
     assert sorted(projections) == list(range(64))
+    if producer is not None:
+        sources = {(v.child, v.core) for v in producer["operands"]["codes"]}
+        overlap = sources.intersection(deployment["placement"])
+        assert len(sources) == 64
+        assert transfers == (64 - len(overlap)) * 33792, "WO projection skipped a legal local activation"
     for access in accesses:
         check_physical(access)
     counts = physical_counts(accesses)

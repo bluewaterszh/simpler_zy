@@ -18,9 +18,9 @@ extern "C" void kernel_entry(int64_t *args) {
     barrier.sync();
     const unsigned column = owner % 6;
     if (column == 0 || column == 1 || column == 3 || column == 4) {
-        const unsigned token = 2 * (owner / 30) + column / 3, half = column % 3;
+        const unsigned token = 2 * (owner / 30) + column / 3;
         auto query = [&](unsigned head, uint64_t) {
-            return reinterpret_cast<const uint8_t *>(table[32 * half + head].sram) + token * 1024;
+            return reinterpret_cast<const uint8_t *>(table[head].sram) + token * 1024;
         };
         exchange::gather_rows(pe, 1, 32, exchange::UniformColumns{1024}, query, frame);
     }

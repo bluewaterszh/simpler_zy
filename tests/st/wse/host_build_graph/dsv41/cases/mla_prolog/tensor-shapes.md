@@ -59,6 +59,13 @@ the QA and KV branches independently after hidden delivery on disjoint groups of
 | `query` | 80 | BF16 `[32, 512]` | Five copies of each token's half of the heads under QKV rules |
 | `window` | 80 | U8 `[256, 544]` | Exact window including untouched slots, plus decoded payload and scale checks |
 
+For a composed Query placement, the 16 Query Blocks may use any 16 members of
+that Device's 20-Core QA cohort. QR delivery places these receivers first and
+keeps the other four members for synchronization. Each of its 64 tables has
+80 ordered QR entries. Each KV receiver's Hidden table holds just the two
+consecutive K64 shards it consumes. A compact Query table holds its own
+half's 32 projected heads in head order.
+
 The duplicate-slot regression flips one bit in a copy of token 0's first KV
 shard after readback. The final windows remain unchanged. The final check must
 report the damaged shard.

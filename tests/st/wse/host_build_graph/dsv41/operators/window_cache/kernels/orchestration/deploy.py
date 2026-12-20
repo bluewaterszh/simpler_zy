@@ -101,7 +101,10 @@ def prepare(batch, inputs, *, device_ids, cores, group_id, rms_epsilon):
     cleanup.callback(release.pop_all().close)
     windows = [{} for _ in devices]
     tables, slots = [], []
-    updates = sorted(set(inputs["slots"].tolist()))
+    # Every reader shares this exact initial image and ordered update stream.
+    initial = inputs["window"].tobytes()
+    updates_bytes = inputs["slots"].tobytes()
+    updates = sorted(set(np.frombuffer(updates_bytes, "<u4").tolist()))
     for child, row in enumerate(receivers):
         for core, base in zip(row, replicas[child], strict=True):
             windows[child][core] = batch.view(
@@ -114,7 +117,7 @@ def prepare(batch, inputs, *, device_ids, cores, group_id, rms_epsilon):
                     target = batch.view(
                         start.tensor((last - first, 544), DataType.UINT8), address=start, child=child, core=core
                     )
-                    batch.write(target, inputs["window"][first:last].tobytes())
+                    batch.write(target, initial[first * 544 : last * 544])
                 if last < 256:
                     start = base + last * 544
                     batch.runtime_write(
@@ -123,7 +126,7 @@ def prepare(batch, inputs, *, device_ids, cores, group_id, rms_epsilon):
                 first = last + 1
             start = base + WINDOW_BYTES
             slots.append(start.tensor((8,), DataType.UINT32))
-            batch.write(batch.view(slots[-1], address=start, child=child, core=core), inputs["slots"].tobytes())
+            batch.write(batch.view(slots[-1], address=start, child=child, core=core), updates_bytes)
             start = start + 32
             tables.append(batch.view(start.tensor((1280,), DataType.UINT8), address=start, child=child, core=core))
     peers = prepare_sram_peers(batch, name="cache", sources=shards, targets=tables)
@@ -140,6 +143,7 @@ def prepare(batch, inputs, *, device_ids, cores, group_id, rms_epsilon):
             layout=layout,
             pending=True,
         )
+    outputs["window"]["image"] = (initial, updates_bytes)
     return Binding(
         worker=worker,
         batch=batch,

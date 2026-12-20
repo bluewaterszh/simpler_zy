@@ -69,8 +69,12 @@ def _check_reduce_scatter(worker, deployment, shards):
 
 
 def _check_inputs(worker, deployment, inputs):
-    for rank, fields in enumerate(deployment["operands"]):
-        address = deployment["windows"][rank % 4][rank // 4]
+    for slot, fields in enumerate(deployment["operands"]):
+        rank = deployment["projections"][slot]
+        if rank is None:
+            assert fields is None
+            continue
+        address = deployment["windows"][slot % 4][slot // 4]
         group, j = divmod(rank, 8)
         expected = (
             inputs["codes"].reshape(8, 8, 4096)[:, group],
@@ -120,7 +124,9 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
             if not repetition:
                 _check_inputs(worker, deployment, inputs)
             else:
-                for slot in range(64):
+                for slot, rank in enumerate(deployment["projections"]):
+                    if rank is None:
+                        continue
                     address = deployment["windows"][slot % 4][slot // 4]
                     upload(worker, address + layout.PARTIAL, b"\xff" * 163840)
                 for view in deployment["outputs"]:

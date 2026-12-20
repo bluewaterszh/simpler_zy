@@ -47,9 +47,14 @@ def project(binding, operands):
         pto_isa_root=binding.pto_isa_root,
     )
     config = binding.config_for("index_project")
-    run = binding.worker.submit(lambda orch, _args, _config: index.launch_into(orch, registration, config))
+    binding.calls.keep(*registration.owned)
+    run = index.submit(
+        registration,
+        lambda orch, _args, _config: index.launch_into(orch, registration, config),
+        calls=binding.calls,
+    )
     binding.complete(run)
-    registration.retire(run)
+    registration.retire(run, calls=binding.calls)
     binding.stages["index_project"] = index
     binding.next_global_offset = index.next_global_offset
     return index

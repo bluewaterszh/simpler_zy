@@ -9,20 +9,26 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include "../../../../common/orchestration/composition.h"
-#include "layout.h"
-#include "../../../../common/core_placement.h"
 #include <array>
+#include <cstdint>
+#include <stdexcept>
 #include <vector>
+
+#include "../../../../common/core_placement.h"
+#include "../../../../common/orchestration/composition.h"
+#include "../../../../common/orchestration/native_arguments.h"
+#include "layout.h"
 
 namespace dsv41::sparse_attn {
 inline constexpr unsigned Kernel = 134;
 inline constexpr unsigned BoundScalars = 6 + 4 * CoreListWords;
 inline constexpr unsigned BoundArgs = 20 * sparse_attn_layout::FIELDS + BoundScalars;
+inline constexpr unsigned PagedTensors = 20 * sparse_attn_layout::PAGED_FIELDS + 1;
+inline constexpr unsigned PagedScalars = BoundScalars + 1;
 using AttentionFields = std::array<std::array<Tensor, sparse_attn_layout::FIELDS>, 20>;
 inline void submit_attention(
     AttentionFields &fields, const std::array<std::array<unsigned, 20>, 4> &cores,
-    const std::array<unsigned, 4> &devices, unsigned child, unsigned group
+    const std::array<unsigned, 4> &devices, unsigned child, unsigned group, uint64_t roles
 ) {
     std::vector<wse::GroupMember> members;
     for (unsigned device = 0; device < 4; ++device)
@@ -34,6 +40,21 @@ inline void submit_attention(
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {group};
+    for (unsigned token = 0; token < 2; ++token) {
+        members.clear();
+        for (unsigned local = 10 * token; local < 10 * (token + 1); ++local) {
+            if (!(roles & (1ull << local))) continue;
+            if (local % 5 == 0 || !(roles & (1ull << (local % 10 < 5 ? local + 5 : local - 5))))
+                throw std::invalid_argument("incomplete cache delivery pair");
+            for (unsigned pe = 0; pe < 4; ++pe)
+                members.push_back({devices[child], cores[child][local], pe});
+        }
+        if (!members.empty()) {
+            const auto id = sparse_attn_layout::PAIR_GROUP + token;
+            orchestration::define_group(id, members, true);
+            launch.group_ids.push_back(id);
+        }
+    }
     for (unsigned local = 0; local < 20; ++local) {
         for (auto &view : fields[local])
             view.manual_dep = true;
@@ -54,7 +75,10 @@ inline void submit_attention(
     orchestration::submit(Kernel, invocation, launch);
 }
 inline void deploy_bound(const ChipTaskArgs &args) {
-    if (args.tensor_count() != 20 * sparse_attn_layout::FIELDS || args.scalar_count() != BoundScalars) __builtin_trap();
+    if (args.tensor_count() != 20 * sparse_attn_layout::FIELDS ||
+        (args.scalar_count() != BoundScalars && args.scalar_count() != PagedScalars))
+        throw std::invalid_argument("invalid attention arguments");
+    const uint64_t roles = args.scalar_count() == PagedScalars ? args.scalar<uint64_t>(BoundScalars) : 0;
     const unsigned child = args.scalar<unsigned>(0), group = args.scalar<unsigned>(1);
     if (child >= 4 || group >= 8 || args.scalar<unsigned>(2 + child) != rt_wse_device_id()) __builtin_trap();
     std::array<unsigned, 4> devices;
@@ -69,8 +93,51 @@ inline void deploy_bound(const ChipTaskArgs &args) {
     for (unsigned local = 0; local < 20; ++local)
         for (unsigned field = 0; field < sparse_attn_layout::FIELDS; ++field)
             fields[local][field] = args.tensor(local * sparse_attn_layout::FIELDS + field).ref();
-    submit_attention(fields, cores, devices, child, group);
+    submit_attention(fields, cores, devices, child, group, roles);
 }
+// Expand the paged input fields to the same eleven typed views as every K134 launch.
+// The metadata word is initialized and local, so it also supplies all unused read-only slots.
+inline void bind_paged(
+    orchestration::NativeArguments &bound, const ChipTaskArgs &root, unsigned first_tensor, unsigned first_scalar
+) {
+    using namespace sparse_attn_layout;
+    constexpr auto input = TensorArgType::INPUT;
+    const uint64_t roles = root.scalar<uint64_t>(first_scalar + BoundScalars);
+    if (roles >> 40 || root.scalar<uint64_t>(first_scalar + 1) != 2)
+        throw std::invalid_argument("invalid paged attention roles or Group");
+    for (unsigned local = 0; local < 20; ++local) {
+        const unsigned slot = local * FIELDS, work = first_tensor + local * PAGED_FIELDS;
+        const unsigned lane = local % 5, half = (local / 5) % 2, token = local / 10;
+        const unsigned output = (roles >> (20 + 3 * (local / 5))) & 7;
+        const bool active = (roles >> local) & 1;
+        if (output >= 5 || (active && !lane)) throw std::invalid_argument("invalid attention lane");
+        const bool primary = active && ((roles >> (32 + 4 * token + lane - 1)) & 1) == half;
+        const auto end = lane == output ? WORKSPACE_BYTES : GATHERED_O;
+        const auto extra = end + SINK_BYTES + MASK_BYTES;
+        const auto size = root.tensor(work).ref().nbytes();
+        const auto base = extra + (lane ? (primary ? PAIR_BYTES : 0) : 512);
+        if (size < base || size > base + (lane ? 0 : 512) || (size - base) % 4)
+            throw std::invalid_argument("paged attention workspace differs from its role");
+        const auto unique = static_cast<uint32_t>((size - base) / 4);
+        bound.tensor_ref(slot, root, work, TensorArgType::INOUT);
+        bound.tensor_ref(slot + 1, root, work + 1, input);
+        bound.tensor(slot + 2, root, work, end, DataType::FLOAT32, {32}, {1}, input);
+        bound.tensor(slot + 3, root, work, unique ? base : 0, DataType::INT32, {unique ? unique : 1u}, {1}, input);
+        bound.tensor_ref(slot + 4, root, work + 2, input);
+        bound.tensor_ref(slot + 5, root, first_tensor + PagedTensors - 1, input);
+        bound.tensor(slot + 6, root, work, 0, DataType::INT32, {1}, {1}, input);
+        bound.tensor(slot + 7, root, work, lane ? 0 : extra, DataType::INT32, {lane ? 1u : 128u}, {1}, input);
+        bound.tensor(
+            slot + 8, root, work, primary ? extra : 0, DataType::UINT8, {primary ? PAIR_BYTES : 1u}, {1}, input
+        );
+        bound.tensor(slot + 9, root, work, 0, DataType::UINT32, {1}, {1}, input);
+        bound.tensor_ref(slot + 10, root, work + 3, input);
+    }
+    for (unsigned i = 0; i < PagedScalars; ++i)
+        bound.value.add_scalar(root.scalar<uint64_t>(first_scalar + i));
+    if (bound.value.has_error()) throw std::invalid_argument("invalid paged attention arguments");
+}
+
 inline orchestration::Tasks
 deploy(orchestration::Composition &graph, const ChipTaskArgs &storage, const orchestration::Tasks &dependencies = {}) {
     return graph.call(storage, deploy_bound, dependencies);

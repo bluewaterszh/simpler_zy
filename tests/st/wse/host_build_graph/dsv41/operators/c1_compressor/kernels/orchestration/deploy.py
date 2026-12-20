@@ -15,21 +15,14 @@ from typing import NamedTuple
 import numpy as np
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
+from .....common import fixed_global_regions as storage
 from .....common import host_binding, peer_binding, tensor_transfer
-from .....common.c1_cache import cache_slots
+from .....common.c1_cache import main_updates
+from .....common.compressor_binding import CompressorInputs
 from .....common.deployment import pack_core_list, place_blocks, require_die
 from .....common.exchange import native as exchange
 from .....common.host_binding import encode_bf16, resident_dependencies
 from . import layout as L
-
-
-def _upload(worker, address, payload):
-    buffer = worker.create_buffer(len(payload))
-    try:
-        buffer.host_view()[:] = payload
-        worker.copy_to(address, buffer)
-    finally:
-        worker.release_buffer(buffer)
 
 
 def _packed(values, width, per_word, words):
@@ -96,8 +89,9 @@ def _layout(members, placement):
     return placement, ranks
 
 
-def _native(worker, images, memories, placement, devices, global_offset, arena_offset):
+def _native(worker, images, memories, placement, devices, global_offset, arena_offset, uploads):
     addresses = [memories[child].get_base_addr(coreid=core) + arena_offset for child, core in placement]
+    storage.preflight(worker, (storage.region("arena", a, L.ARENA) for a in addresses))
     sources = [
         tensor_transfer.Endpoint(address, L.ARENA, child, core, devices[child])
         for address, (child, core) in zip(addresses, placement, strict=True)
@@ -108,6 +102,7 @@ def _native(worker, images, memories, placement, devices, global_offset, arena_o
         memories,
         consumer_devices=devices,
         global_offset=global_offset,
+        _pending=uploads,
         device_ids=devices,
     )
     if images is not None:
@@ -115,7 +110,7 @@ def _native(worker, images, memories, placement, devices, global_offset, arena_o
             for offset, payload in image.items():
                 if offset + len(payload) > L.ARENA:
                     raise ValueError("compressor input exceeds the private data region")
-                _upload(worker, address + offset, payload)
+                uploads.add(exchange.upload, address + offset, payload)
     transport = binding.transport
     return addresses, transport, binding
 
@@ -142,6 +137,7 @@ class Deployment:
     transfer_program: object = None
     auxiliary: tuple = ()
     metadata: dict = field(default_factory=dict)
+    pool_updates: tuple = ()
 
     def _phase(self, orch, entry, config, phase, options, dependencies):
         # Collected batches have disjoint output arenas on the same Cores.
@@ -229,6 +225,7 @@ class Deployment:
                 width=128,
                 global_offset=cursor,
                 device_ids=self.device_ids,
+                _pending=self.binding.uploads,
             )
             cursor = binding["transfer"].next_global_offset
         plans = tuple(binding["transfer"] for binding in self.metadata["batch_bindings"])
@@ -238,7 +235,7 @@ class Deployment:
         if self.transfers is not None:
             self.transfer_program = exchange.build(build_dir=build_dir, pto_isa_root=pto_isa_root)
 
-    def launch_batch(self, entry, batch=0, *, config=None, consumers=()):
+    def launch_batch(self, entry, batch=0, *, config=None, consumers=(), calls=None):
         # The completed consumer invocation acknowledges reuse of the arena.
         if self.metadata.get("completion") is not None:
             self.metadata["completion"].wait()
@@ -246,18 +243,31 @@ class Deployment:
             consumer.wait()
         if self.options["collect"]:
             self.addresses, self.transport, self.binding, self.auxiliary = self.metadata["batch_storage"][batch]
+        self.metadata["inputs"].validate(self, batch)
         binding = self.metadata["batch_bindings"][batch]
         if binding["completion"] is not None:
             binding["completion"].wait()
         self.transfers = binding["transfer"]
         x, q = binding["source"], binding["query"]
+        pending = []
         for rank, address in enumerate(self.addresses):
             if q is not None:
                 shards = q[:, rank::80].transpose(1, 0, 2)
-                _upload(self.worker, address + L.Q_SOURCE, np.asarray(shards, "u1").tobytes())
+                payload = np.asarray(shards, "u1").tobytes()
+                if len(payload) != 136 * (1 + (rank < 48)):
+                    raise ValueError("invalid C1 query shard")
+                pending.append((address + L.Q_SOURCE, payload))
             if not binding["shards"]:
                 shard = np.asarray(x)[:, rank * 64 : (rank + 1) * 64]
-                _upload(self.worker, address + L.X, encode_bf16(shard))
+                payload = encode_bf16(shard)
+                if len(payload) != 1024:
+                    raise ValueError("invalid C1 activation shard")
+                pending.append((address + L.X, payload))
+        inputs = tuple(storage.region("C1 batch input", a, len(data)) for a, data in pending)
+        storage.preflight(self.worker, inputs, disjoint=True)
+        for address, payload in pending:
+            exchange.upload(self.worker, address, payload)
+        local = storage.Image(self.worker, inputs) if inputs else None
         config = config or CallConfig()
         handles = self.transfer_program.register(self.worker, self.transfers.counts) if self.transfers else None
         self.metadata["transfer_registrations"] = () if handles is None else tuple(handles.values())
@@ -269,14 +279,16 @@ class Deployment:
             for phase in range(4 if self.options["collect"] else 3):
                 previous = (self._phase(orch, entry, config, phase, opts, previous),)
 
-        completion = self.worker.submit(orchestration)
+        if calls is not None:
+            calls.keep(*self.metadata["transfer_registrations"])
+        completion = self.metadata["inputs"].submit(self, batch, orchestration, calls, local=local)
         self.metadata["completion"] = completion
         return completion
 
-    def launch(self, entry, *, config=None):
+    def launch(self, entry, *, config=None, calls=None):
         completion = None
         for batch in range(len(self.options["batches"])):
-            completion = self.launch_batch(entry, batch, config=config)
+            completion = self.launch_batch(entry, batch, config=config, calls=calls)
         return completion
 
 
@@ -330,12 +342,14 @@ def prepare(
     if "gamma" in inputs:
         for image in images[:8]:
             image[L.GAMMA] = np.asarray(inputs["gamma"], "<f4").reshape(512).tobytes()
+    updates = ()
     if main is not None:
         pool = main["pool"]
         if pool.get("memory") != "global" or pool.get("worker") is not worker:
             raise ValueError("main pool must be this Worker's native external GM")
 
-        cache_slots(main["table"], pool["shape"][0], inputs["start"], 8)
+        updates = main_updates(worker, main, devices, inputs["start"], 8)
+        storage.preflight(worker, updates)
         pages = np.asarray(main["table"], "<u4").ravel()
         if pages.nbytes > L.MAIN - L.PAGES:
             raise ValueError("main page table exceeds arena")
@@ -350,7 +364,10 @@ def prepare(
                 ],
                 "<u8",
             ).tobytes()
-    addresses, transport, binding = _native(worker, images, memories, placement, devices, global_offset, arena_offset)
+    uploads = peer_binding.Uploads(worker, memories, devices)
+    addresses, transport, binding = _native(
+        worker, images, memories, placement, devices, global_offset, arena_offset, uploads
+    )
     outputs = (
         {
             "latent": [(r, L.PARTIAL + r * 2048, 2048) for r in range(8)],
@@ -393,7 +410,7 @@ def prepare(
         cursor = binding.next_global_offset + 64
         for batch in range(1, len(batches)):
             batch_addresses, batch_transport, batch_binding = _native(
-                worker, None, memories, placement, devices, cursor, arena_offsets[batch]
+                worker, None, memories, placement, devices, cursor, arena_offsets[batch], uploads
             )
             auxiliary = tuple(
                 (m.get_base_addr(memory="global") + batch_binding.next_global_offset).tensor(
@@ -404,6 +421,8 @@ def prepare(
             plans.append(_BatchStorage(batch_addresses, batch_transport, batch_binding, auxiliary))
             cursor = batch_binding.next_global_offset + 64
         result.metadata["batch_storage"] = tuple(plans)
+    result.pool_updates = updates
     result.metadata["batch_bindings"] = batch_bindings
     result._resident(memories, build_dir=build_dir, pto_isa_root=pto_isa_root)
+    result.metadata["inputs"] = CompressorInputs(result, cache, images, L, 1)
     return result

@@ -10,12 +10,14 @@
 """Both original LI cases preserve all exact outputs and two-round reuse."""
 
 import os
+from unittest.mock import patch
 
 import pytest
 from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
+from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
 from tests.st.wse.host_build_graph.dsv41.common import indexer_build
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
@@ -71,11 +73,38 @@ def test_reuse_registration(request, tmp_path, st_device_ids, st_platform):
             path = tmp_path / f"run_{generation}"
             path.mkdir()
             config.output_prefix = str(path / "capture")
-            completion = worker.submit(launch)
+            completion = binding.submit(registration, launch)
             completion.wait(timeout=1800)
-            check_projection(path / "capture", st_device_ids, with_k=True, li=True)
+            check_projection(path / "capture", st_device_ids, with_k=True, li=True, binding=binding)
             application.example("li_chain", lambda _: runner._read_outputs(worker, binding, None), runner.compare)
-        registration.retire(completion)
+            if generation == 0:
+                first = completion
+                runner.reject_registration_changes(binding, registration, launch)
+                handle = registration.k[8]
+                duplicate = built.k.register(worker, (8,), kernel_id=binding.kernel_ids["k"])[8]
+                try:
+                    assert duplicate is not handle and duplicate.digest == handle.digest
+                    registration.k[8] = duplicate
+                    with (
+                        patch.object(storage, "submit", side_effect=AssertionError("wrong token reached submit")),
+                        pytest.raises(ValueError, match="registration k"),
+                    ):
+                        binding.submit(registration, launch)
+                finally:
+                    registration.k[8] = handle
+                    worker.unregister(duplicate)
+        expected = tuple(registration.owned)
+        assert len(expected) == 4 and completion is not first
+        with patch.object(worker, "unregister", wraps=worker.unregister) as release:
+            with pytest.raises(ValueError, match="latest issued RunHandle"):
+                registration.retire(first)
+            release.assert_not_called()
+            binding.validate(registration)
+            registration.retire(completion)
+            assert [c.args[0] for c in release.call_args_list] == list(reversed(expected))
+            with pytest.raises(RuntimeError, match="already retired"):
+                registration.retire(completion)
+            assert release.call_count == len(expected)
 
 
 def test_li_chain_remapped(request, tmp_path, st_device_ids):

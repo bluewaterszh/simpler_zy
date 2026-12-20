@@ -52,6 +52,10 @@ def build_program(work_dir, *, pto_isa_root=None):
 
 
 def prepare(worker, inputs, *, device_ids=deployment.DEVICE_IDS, group_id=2, placement=None, batch=None):
+    if isinstance(inputs, deployment.FetchedRows):
+        return deployment.prepare(
+            None, inputs, device_ids=tuple(device_ids), group_id=group_id, placement=placement, worker=worker
+        )
     values = {name: value.data if hasattr(value, "axes") else value for name, value in inputs.items()}
     values.setdefault("query", values.get("q"))
     values.setdefault("visible", values.get("slots", values.get("window_slots")))
@@ -65,9 +69,14 @@ def prepare(worker, inputs, *, device_ids=deployment.DEVICE_IDS, group_id=2, pla
         return binding
 
 
+def launch_into(orch, handle, binding, config, *, dependencies=()):
+    calls = [host_binding.invocation_args(task, dependencies) for task in binding.task_args_by_device]
+    return orch.submit_next_level_group(handle, calls, config, workers=list(range(4)))
+
+
 def launch(worker, handle, binding, config):
     def root(orch, _args, _config):
-        orch.submit_next_level_group(handle, binding["tasks"], config, workers=list(range(4)))
+        launch_into(orch, handle, binding, config)
 
     return binding["batch"].launch(worker, root)
 
@@ -108,45 +117,3 @@ def validate_fetch_inputs(inputs):
     if window.dtype != np.uint8 or window.size != 256 * 544:
         raise ValueError("Fetch requires 256 window records of 544 bytes")
     return encode_query(inputs["q"])
-
-
-def upload(worker, address, data):
-    payload = memoryview(np.ascontiguousarray(data)).cast("B")
-    staging = worker.create_buffer(len(payload))
-    try:
-        staging.host_view()[:] = payload
-        worker.copy_to(address, staging)
-    finally:
-        worker.release_buffer(staging)
-
-
-def bind_chained(worker, bindings, *, workspaces, device_ids=deployment.DEVICE_IDS, scope_owners=None):
-    """Bind an active Fetch caller's shards and upload its complete control records."""
-    result = deployment.prepare_bound(
-        worker, bindings, workspaces=workspaces, device_ids=device_ids, scope_owners=scope_owners
-    )
-    for key, fields in bindings.items():
-        metadata = np.array(
-            [
-                int(fields.get("query_compact", False)),
-                int(fields.get("chained", True)),
-                fields.get("has_selection", 1),
-                fields.get("page_count", 0),
-                fields.get("cache_rows", 0),
-                fields.get("count", 0),
-                fields.get("mode", 0),
-                int("records" in fields),
-            ],
-            dtype="<u8",
-        )
-        upload(worker, workspaces[key], metadata)
-        if fields.get("query_compact", False):
-            for pe in range(4):
-                upload(worker, workspaces[key] + deployment.QUERY + (16 * pe + 8) * 1024, np.zeros(8192, "u1"))
-    return result
-
-
-def invoke_bound(orch, handle, binding, config, *, dependencies=()):
-    """Dispatch already prepared Fetch fields through the shared attention stage."""
-    calls = [host_binding.invocation_args(task, dependencies) for task in binding.task_args_by_device]
-    return orch.submit_next_level_group(handle, calls, config, workers=list(range(len(binding.device_ids))))

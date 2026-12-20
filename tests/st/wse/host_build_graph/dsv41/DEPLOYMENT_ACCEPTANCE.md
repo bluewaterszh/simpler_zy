@@ -15,6 +15,8 @@ placement and tolerance policy. Compare the same mode before and after.
 | ----- | ----: | -----: | --------------- |
 | Basic L0 SWA | 64 | 1360 | 110 |
 | MLA Prolog component chain | 40 | 816 | 17 outputs |
+| L2 C2 Full default | 85 | 1720 | 118, covering 350 physical owners |
+| Scan through attention within that layer | 8 | 200 | Included in the same 118 checks |
 
 For each invocation require one root submission, one Run, one grouped
 NEXT_LEVEL, four Dispatches and one final wait. Count actual task IDs per
@@ -39,6 +41,101 @@ independent CPU references. The L0 perturbation BF16(x * 0.875 + 0.0625)
 has a recorded baseline of 106/110. Report slot0_result through slot3_result
 and their out-of-tolerance counts separately, even when all arrays match the
 baseline. Never relax tolerances or count these failures as a full pass.
+
+## Shared Scan inputs and deferred plans
+
+Check the first and last byte of every GM home during both uses of a full
+Scan batch. Check each of the sixteen split K and scale replicas in a Host
+rescan. Reject overlapping writes before a device copy. After actual
+retirement, check legal reuse at the same addresses. Distinguish a planning
+failure with zero transfers from a failed copy with a committed prefix.
+Test two successive cache updates and confirm exactly one revision per
+successful fence. Inject late conflicts in the final peer table or transfer
+configuration. Reject stale K weights and other replaced fixed inputs
+before the first submission. Retain active inputs until confirmed cleanup.
+
+For every token, read the ordered candidate IDs already observed by the
+[Scan checks](cases/common/native_validation.py). Separate launch count,
+directory entries, synchronization, summary payload, header return and C1
+selection broadcast. An empty rescan can still have fourteen logical
+directory entries and all fifteen synchronization participants. Count
+a summary receiver only when another stripe contributes data. Verify
+actual descriptor loads with instruction evidence separately.
+
+## L2 Scan and attention
+
+The [L2 runner](cases/layers/l2_c2_full/runner.py) records the complete
+layer from input initialization through the FFN fence. Count external
+Engram, Combine and negative-control invocations separately. Check each
+submitted root window and the resolved ABI for each stage. Verify all
+80 normalized shards, 64 QR replicas, active Q and W roles, ordered
+reduction tables, the four pool writers and 128 K destinations. Reconcile
+every Host copy with its planned bytes and physical destination, including
+the one shared pool upload. Check the allocation, alignment tail and fixed
+ranges of every Core. Replay must reproduce all 350 owner byte strings
+without another initialization. The four Device graphs must each contain
+one K138 with 30 Blocks and one K134 with 20 Blocks. Require an explicit
+edge from that Device's K138 to K134, one grouped call, four Dispatches
+and one completion wait for the layer. The front's K216 and K221 must have independent
+Q and KV producer paths through the recorded graph. Check their actual
+output descriptors against the submitted K134 inputs after completion.
+
+The [edge audit](cases/common/scan_attention.py) checks actual control
+records, SRAM offsets, page prefixes, ordered Endpoint tables, stable
+padding, selection headers and the sixteen WO inputs. Its placement
+calculation counts logical payload bytes. Record the measured H2D calls,
+bytes and time separately. Synchronization capture also checks the two
+Device-local Scan groups, each active cache-pair group and all twenty
+full-die attention rounds. Instruction and link traffic require their own
+measurements. Match all participating PEs by task, role and physical
+Device. Include the two K138 full-die rounds and ordered reuse of local
+Groups 0 and 1. The two independent branches must meet at their real
+consumers. Keep the original explicit K138 to K134 dependency.
+
+For the default layer each Device launches 30 Scan Blocks, of which two
+score nonempty stripes. Check the 212 edge reservations, 437760 B largest
+Core total and 27742720 B sum over Cores. The initial 836 static transfers
+cover 13130304 B. Require each physical byte exactly once, within its actual
+allocation generation. Read stable bytes after completion and compare
+every digest. Equivalent split or packed transfers must cover the same
+bytes and use the same physical allocation. Report call counts separately.
+For this placement, independently reconstruct the 560 runtime write
+declarations covering 14356488 B and compare their multiplicities, offsets,
+lengths, Worker, batch and allocation. Trace the entire physical Scratch
+allocation at each phase, including its unused suffixes. Verify a current
+producer for each read and completion before storage reuse. Declaration
+counts alone cannot establish instruction traffic or first access.
+
+Enable `SIMPLER_WSE_CAPTURE_SYNC=1` for the synchronization checks.
+Join each Dispatch to its submitted Run, callable, child and physical
+Device. Match local Dispatch IDs and capture indices per Device. Check
+actual membership, arrivals, releases and epochs for both the original
+invocation and replay. Preserve failed attempts and timeout waits alongside
+the successful calls.
+
+The capture directory includes the four submitted argument lists and
+[conditional placement costs](cases/common/edge_placement.py). Check
+`score.json` and `partial.json` over all 120 slots and inspect the
+individual merge, paired-reader and reduction alternatives in
+`coupled.json`. Every excluded slot must match a specific placement request.
+The minima apply to the stated role constraints. The case records its
+ordered input inventory and the original per-owner bytes in `storage.bin`.
+Check that inventory, all 350 raw storage records and their original scores
+across the changed and fresh runs, including when numerical checks fail.
+
+- `test_scan_attention_replay_and_rebind` preserves the combined sink
+  and visible-slot change with remapped input, Scan, attention and WO.
+  Compare both same-Worker and fresh-Worker runs before reporting all
+  original numerical failures. The combined sample has a recorded
+  113/118 baseline. Equal arrays across runs still require every check.
+- `test_scan_attention_replay_changed_input_fresh` changes only
+  BF16(x * 0.875 + 0.0625) at fixed placement. Two public third-upload
+  failures must restore the original allocation set. Replay must issue
+  zero initialization. Distinguish the previous handle's wait from the
+  new invocation's terminal wait.
+- `test_l2_selection_resident_l3` checks a real accepted export and the
+  resident successor. Only the original L2 placement can issue the lease.
+  The file-backed L3 case retains its separate checks.
 
 ## Physical handoffs and resources
 

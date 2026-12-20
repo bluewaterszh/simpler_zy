@@ -98,18 +98,45 @@ inline void gather_rows(
     if (lane.has_barrier()) lane.sync();
 }
 
-inline void allgather_inplace(const peer::Group &lane, unsigned pe, const uint32_t *prefix, uint8_t *packet) {
+inline void allgather_inplace(
+    const peer::Group &lane, unsigned pe, const uint32_t *prefix, uint8_t *packet, int destination_rank = -1
+) {
+    pipe_sync();
     lane.sync();
-    for (unsigned peer = 0; peer < lane.size(); ++peer) {
-        if (peer == lane.rank()) continue;
-        const unsigned width = prefix[peer + 1] - prefix[peer];
-        const unsigned first = prefix[peer] + width * pe / 4;
-        const unsigned last = prefix[peer] + width * (pe + 1) / 4;
-        auto *dst = packet + first;
-        auto *src =
-            reinterpret_cast<const uint8_t *>(lane.peer_address(peer, reinterpret_cast<uint64_t>(dst), last - first));
-        copy_bytes(dst, src, last - first);
+    if (destination_rank < 0 || lane.rank() == static_cast<unsigned>(destination_rank)) {
+        for (unsigned peer = 0; peer < lane.size(); ++peer) {
+            if (peer == lane.rank()) continue;
+            const unsigned width = prefix[peer + 1] - prefix[peer];
+            const unsigned first = prefix[peer] + width * pe / 4;
+            const unsigned last = prefix[peer] + width * (pe + 1) / 4;
+            auto *dst = packet + first;
+            auto *src = reinterpret_cast<const uint8_t *>(
+                lane.peer_address(peer, reinterpret_cast<uint64_t>(dst), last - first)
+            );
+            copy_bytes(dst, src, last - first);
+        }
     }
+    pipe_sync();
     lane.sync();
+}
+
+// The root reads its own contribution directly. All lanes owe a consumed sync after the gather.
+inline void begin_gather_others(
+    const peer::Group &lane, unsigned pe, const uint8_t *local, uint8_t *dest, unsigned bytes, unsigned root
+) {
+    if (root >= lane.size()) __builtin_trap();
+    pipe_sync();
+    lane.sync();
+    if (lane.rank() == root) {
+        gather_rows(
+            pe, 1, lane.size() - 1, UniformColumns{bytes},
+            [&](unsigned index, uint64_t n) {
+                const unsigned rank = index < root ? index : index + 1;
+                return reinterpret_cast<const uint8_t *>(lane.peer_address(rank, reinterpret_cast<uint64_t>(local), n));
+            },
+            dest
+        );
+    }
+    pipe_sync();
 }
 }  // namespace exchange

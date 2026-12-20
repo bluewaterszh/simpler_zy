@@ -9,7 +9,7 @@
 
 """Build and launch KV Fetch and sparse attention with an optional selection gather."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -18,20 +18,17 @@ from simpler.task_interface import ChipCallable, CoreCallable, DataType, TaskArg
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
-from ...operators.sparse_attn.kernels.orchestration.deploy import placement
-from ...operators.sparse_attn.kernels.orchestration.layout import WORKSPACE_BYTES
-from ...operators.sparse_attn.program import (
-    bind_chained,
-    invoke_bound,
-    upload,
-    validate_fetch_inputs,
-)
+from ...operators.sparse_attn.kernels.orchestration.deploy import FetchedRows, placement
+from ...operators.sparse_attn.kernels.orchestration.layout import ALL_STATS, GATHERED_O, QUERY, WORKSPACE_BYTES
 from ...operators.sparse_attn.program import build_program as build_attention
+from ...operators.sparse_attn.program import launch_into, validate_fetch_inputs
+from ...operators.sparse_attn.program import prepare as prepare_attention
+from .. import fixed_global_regions as storage
 from .. import host_binding
 from ..deployment import CORE_LIST_WORDS, pack_core_list, require_die
 from ..exchange import native as exchange
 from ..index_scan_inputs import SELECTION, bind_id_rows, query_groups
-from ..peer_binding import Region
+from ..peer_binding import Region, Uploads
 from ..tensor_transfer import Endpoint
 from ..topology import CORES_PER_DEVICE, FA_GROUPS, scope_placement
 
@@ -43,13 +40,11 @@ class Program:
     exchange: object = None
 
     def register(self, worker, deployment):
-        handles = dict(
-            fetch=worker.register(self.fetch),
-            attention=worker.register(self.attention),
-        )
-        if self.exchange is not None:
-            handles["exchange"] = self.exchange.register(worker, deployment.selection.counts)
-        return handles
+        with host_binding.registering(worker) as keep:
+            handles = dict(fetch=keep(worker.register(self.fetch)), attention=keep(worker.register(self.attention)))
+            if self.exchange is not None:
+                handles["exchange"] = keep(self.exchange.register(worker, deployment.selection.counts))
+            return handles
 
 
 def build_program(work_dir, *, pto_isa_root=None, gather=False):
@@ -89,6 +84,31 @@ HEADER_BYTES = SELECTION * 4
 FIELDS = ("role", "selection", "records", "count", "pages", "pool")
 
 
+@dataclass(frozen=True)
+class PoolSource:
+    pool: dict
+    generation: storage.Image
+    revision: int
+    homes: tuple
+    region: storage.Region
+
+    def require(self, worker, devices):
+        self.generation.require(worker, self.revision)
+        pool = self.pool
+        if (
+            pool.get("generation") is not self.generation
+            or pool["worker"] is not worker
+            or tuple(pool["device_ids"]) != devices
+            or tuple(pool["home_tensors"]) != self.homes
+            or pool["global_offset"] != self.homes[0].byte_offset
+            or tuple(pool["shape"]) != tuple(self.homes[0].shapes)
+            or pool["nbytes"] != self.region.size
+            or pool["memory"] != "global"
+            or not any(r.starts == self.region.starts and r.size == self.region.size for r in self.generation.regions)
+        ):
+            raise ValueError("Fetch pool generation does not own these home views")
+
+
 @dataclass
 class Deployment:
     fetch_args: tuple
@@ -96,7 +116,55 @@ class Deployment:
     device_ids: tuple
     endpoints: dict
     next_global_offset: int
+    worker: object
+    reservations: tuple
+    writes: tuple
+    uploads: Uploads
+    pool_source: PoolSource | None = None
     selection: object = None
+    signature: tuple = field(init=False, repr=False)
+
+    def _signature(self):
+        return (
+            self.worker,
+            self.device_ids,
+            self.reservations,
+            self.writes,
+            self.uploads,
+            self.pool_source,
+            self.selection,
+            tuple(storage.arguments(args) for args in self.fetch_args),
+            tuple(storage.arguments(args) for args in self.attention.task_args_by_device),
+        )
+
+    @property
+    def pending(self):
+        return self.uploads if self.image is None else None
+
+    @property
+    def image(self):
+        return self.uploads.image
+
+    def validate(self):
+        if self.pool_source is not None:
+            self.pool_source.require(self.worker, self.device_ids)
+        if self.signature != self._signature():
+            raise ValueError("Fetch changed its page, selection or pool arguments")
+        if self.pending is None:
+            self.uploads.verify()
+            storage.preflight(self.worker, self.writes)
+            if self.selection is not None:
+                self.selection.validate()
+        else:
+            storage.preflight(self.worker, self.reservations)
+            self.uploads.check()
+
+    def initialize(self):
+        if self.pending is None:
+            raise ValueError("Fetch already initialized")
+        self.validate()
+        self.uploads.initialize()
+        return self
 
     @property
     def outputs(self):
@@ -107,17 +175,28 @@ class Deployment:
         return self.attention.output_endpoints
 
     def launch(self, orch, handles, config, *, dependencies=()):
+        if self.pending is not None:
+            raise ValueError("Fetch requires completed initialization")
+        self.validate()
+        if (
+            "fetch" not in handles
+            or "attention" not in handles
+            or (self.selection is not None and not self.selection.counts.issubset(handles.get("exchange", ())))
+        ):
+            raise ValueError("missing Fetch or attention handle")
+        storage.begin_writes(self.worker, self.writes)
         if self.selection is not None:
             dependencies = self.selection.launch(orch, handles["exchange"], config, dependencies=dependencies)
         tasks = [host_binding.invocation_args(blueprint, dependencies) for blueprint in self.fetch_args]
         fetched = orch.submit_next_level_group(handles["fetch"], tasks, config, workers=list(range(4)))
-        return invoke_bound(orch, handles["attention"], self.attention, config, dependencies=(fetched,))
+        return launch_into(orch, handles["attention"], self.attention, config, dependencies=(fetched,))
 
 
 def _pool_views(worker, inputs, memories, devices, offset, *, allow_views_only):
     if type(offset) is not int or offset < 0:
         raise ValueError("Fetch GM offset must be a nonnegative byte offset")
     resident = inputs.get("pool_binding")
+    pool = inputs.get("pool")
     if resident is None:
         data = np.asarray(inputs["pool"])
         if data.dtype != np.uint8 or data.ndim != 2 or data.shape[1] != 320:
@@ -130,7 +209,6 @@ def _pool_views(worker, inputs, memories, devices, offset, *, allow_views_only):
             raise ValueError("Fetch requires one pool view per child")
         slots = inputs["pool_slots"]
         start = resident[0].byte_offset
-        pool = inputs.get("pool")
         if not isinstance(pool, dict):
             if not allow_views_only:
                 raise ValueError("resident C1 Fetch requires the producer pool metadata")
@@ -151,7 +229,15 @@ def _pool_views(worker, inputs, memories, devices, offset, *, allow_views_only):
     views = tuple((window + start).tensor(shapes=(slots, 320), dtype=DataType.UINT8) for window in windows)
     if resident is not None and tuple(resident) != views:
         raise ValueError("Fetch pool views must name the same payload on every child")
-    return views, (windows[0] + start, data), max(offset, (start + slots * 320 + 63) // 64 * 64)
+    source = None
+    region = storage.global_region("Fetch pool", memories, devices, start, slots * 320)
+    if resident is not None and isinstance(pool, dict):
+        generation = pool.get("generation")
+        if not isinstance(generation, storage.Image):
+            raise ValueError("Fetch pool needs its producer generation")
+        source = PoolSource(pool, generation, generation.revision, views, region)
+        source.require(worker, devices)
+    return views, (windows[0] + start, data), max(offset, (start + slots * 320 + 63) // 64 * 64), source, region
 
 
 def _resident(fields, name, endpoint, owner, nbytes, live, *, allow_prefix=False):
@@ -225,7 +311,7 @@ def _gather_selection(worker, fetch, sources, headers, memories, owners, workspa
     regions = []
     for token, source in enumerate(sources):
         if headers is not None:
-            upload(worker, source.address, headers[token])
+            fetch.uploads.add(exchange.upload, source.address, headers[token].tobytes())
         # Keep the full source live through preflight. Only the header is distributed.
         source = source.slice(0, HEADER_BYTES)
         window = memories[source.child].get_base_addr(coreid=source.core)
@@ -258,11 +344,27 @@ def _gather_selection(worker, fetch, sources, headers, memories, owners, workspa
         device_ids=devices,
         global_offset=fetch.next_global_offset,
         local_barriers=True,
+        _pending=fetch.uploads,
     )
     fetch.next_global_offset = fetch.selection.next_global_offset
 
 
-def fetch_attention(  # noqa: PLR0912, PLR0915
+def _device_writes(workspaces, bindings, endpoints):
+    """Fetch emits records only on the four cache lanes. FA owns separate work rows."""
+    for key, base in workspaces.items():
+        _, _, lane = key
+        if bindings[key]["query_compact"]:
+            for pe in range(4):
+                yield storage.region("packed query", base + QUERY + 16384 * pe, 8192)
+        end = GATHERED_O if lane else WORKSPACE_BYTES
+        yield storage.region("attention work", base + ALL_STATS, end - ALL_STATS)
+        if lane:
+            for name in ("records", "count"):
+                ep = endpoints[key][name]
+                yield storage.region(name, ep.address, ep.nbytes)
+
+
+def plan_fetch(  # noqa: PLR0912, PLR0915
     worker,
     inputs,
     selection=None,
@@ -273,6 +375,7 @@ def fetch_attention(  # noqa: PLR0912, PLR0915
     gather=False,
     extra_live=(),
     extra_writes=(),
+    _replacing=False,
 ):
     """Use local selection headers or gather one header per token into the Fetch inputs."""
     devices = tuple(device_ids)
@@ -280,7 +383,7 @@ def fetch_attention(  # noqa: PLR0912, PLR0915
     physical = scope_placement(inputs.get("scope_owners"))
     if gather and (type(global_offset) is not int or global_offset < 0 or global_offset % 64):
         raise ValueError("selection GM offset must be a nonnegative aligned byte offset")
-    pool, (pool_address, data), next_offset = _pool_views(
+    pool, (pool_address, data), next_offset, source, pool_region = _pool_views(
         worker, inputs, memories, devices, global_offset, allow_views_only=gather
     )
     slots = pool[0].shapes[0]
@@ -375,6 +478,11 @@ def fetch_attention(  # noqa: PLR0912, PLR0915
                 compact = cache[key].get("query_compact", True)
                 for name, size in (("query", (32 if compact else 128) * 512 * 2), ("window", 256 * 544)):
                     _resident(fields, name, cache[key][name], physical[owner], size, live, allow_prefix=gather)
+            metadata = np.array([int(compact), 1, 1, 0, slots, 0, 0, int(lane != 0)], dtype="<u8")
+            uploads.append((base, metadata))
+            if compact:
+                for pe in range(4):
+                    uploads.append((base + QUERY + (16 * pe + 8) * 1024, np.zeros(8192, "u1")))
             alloc("sink", sink[32 * half : 32 * (half + 1)])
             alloc("role", np.array([token, lane], "<u4"))
             if gather:
@@ -428,17 +536,67 @@ def fetch_attention(  # noqa: PLR0912, PLR0915
     # A Scan-produced selection is a view inside its writer's arena.
     host_binding.validate(memories, devices, live=live + writes, writes=extra_writes)
     host_binding.validate(memories, devices, live=live + incoming, writes=writes)
+    attention = prepare_attention(worker, FetchedRows(bindings, workspaces, physical), device_ids=devices)
+    targets = tuple(storage.region(name, e.address, e.nbytes) for name, e in writes)
     if data is not None:
-        upload(worker, pool_address, data)
+        targets += (pool_region,)
+    storage.preflight(
+        worker,
+        (*targets, *(storage.region(name, e.address, e.nbytes) for name, e in extra_writes)),
+        replacing=_replacing,
+    )
+    # Reserve these fixed Fetch views before a producer allocates its dynamic Scan scratch.
+    for _, endpoint in live + incoming + writes:
+        memories[endpoint.child].bind_input(endpoint.tensor(), shape=(endpoint.nbytes,), dtype=DataType.UINT8)
+    if data is not None:
+        uploads.insert(0, (pool_address, data))
+    pending = Uploads(worker, memories, devices)
+    # A Scan-produced selection is a dynamic input ordered by the graph.
+    # Query, Window, resident pages and the home aliases remain stable through FA.
+    pending.borrow(ep for _, ep in live)
+    if data is None:
+        pending.borrow_region(pool_region)
+    if source is not None:
+        pending.protect(source.generation)
     for address, payload in uploads:
-        upload(worker, address, payload)
+        pending.add(exchange.upload, address, payload.tobytes())
     for task, placement_ids in zip(tasks, cores):
         task.add_scalar(page_count)
         task.add_scalar(slots)
         for word in pack_core_list(placement_ids):
             task.add_scalar(word)
-    attention = bind_chained(worker, bindings, workspaces=workspaces, device_ids=devices, scope_owners=physical)
-    fetch = Deployment(tuple(tasks), attention, devices, endpoints, next_offset)
+    device_writes = tuple(_device_writes(workspaces, bindings, endpoints))
+    fetch = Deployment(
+        tuple(tasks), attention, devices, endpoints, next_offset, worker, targets, device_writes, pending, source
+    )
     if gather:
         _gather_selection(worker, fetch, selection_sources, headers, memories, physical, workspace_offset)
+    pending.check(replacing=_replacing)
+    fetch.signature = fetch._signature()
     return fetch
+
+
+def fetch_attention(
+    worker,
+    inputs,
+    selection=None,
+    *,
+    device_ids,
+    workspace_offset=0,
+    global_offset=0,
+    gather=False,
+    extra_live=(),
+    extra_writes=(),
+):
+    """Initialize the same Fetch plan used by the jointly prepared C1 rescan."""
+    return plan_fetch(
+        worker,
+        inputs,
+        selection,
+        device_ids=device_ids,
+        workspace_offset=workspace_offset,
+        global_offset=global_offset,
+        gather=gather,
+        extra_live=extra_live,
+        extra_writes=extra_writes,
+    ).initialize()

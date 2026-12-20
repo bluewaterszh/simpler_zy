@@ -19,9 +19,10 @@ from simpler.task_interface import ChipCallable, CoreCallable, DataType, TaskArg
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
+from ...common import fixed_global_regions as storage
 from ...common.deployment import CORE_LIST_WORDS, pack_core_list, require_die
 from ...common.exchange import native
-from ...common.host_binding import encode_bf16, preparation
+from ...common.host_binding import encode_bf16, preparation, registering
 from .kernels.orchestration.deploy import (
     DOWN_GROUPS,
     DOWN_WIDTHS,
@@ -243,20 +244,23 @@ class CombineProgram:
     exchange: object
 
     def register(self, worker, counts):
-        return {
-            count: worker.register(
-                ChipCallable.build(
-                    signature=[direction for _ in range(count) for direction in (D.INOUT, D.IN, D.IN)]
-                    + [D.IN]
-                    + [D.SCALAR] * (5 + CORE_LIST_WORDS),
-                    func_name="aicpu_combine_entry",
-                    config_name="aicpu_combine_config",
-                    binary=self.orchestration,
-                    children=[(136, self.core)],
+        with registering(worker) as keep:
+            return {
+                count: keep(
+                    worker.register(
+                        ChipCallable.build(
+                            signature=[direction for _ in range(count) for direction in (D.INOUT, D.IN, D.IN)]
+                            + [D.IN]
+                            + [D.SCALAR] * (5 + CORE_LIST_WORDS),
+                            func_name="aicpu_combine_entry",
+                            config_name="aicpu_combine_config",
+                            binary=self.orchestration,
+                            children=[(136, self.core)],
+                        )
+                    )
                 )
-            )
-            for count in sorted(set(counts))
-        }
+                for count in sorted(set(counts))
+            }
 
 
 def build_combine(platform="wsesim", *, build_dir, pto_isa_root=None):
@@ -295,6 +299,7 @@ def prepare_combine(
     arenas, metadata, receivers = [], [], []
     result = {"x": [], "pre_mix": []}
     frames = combine_destinations(memories, device_ids, sram_offset, outputs, routes, mixed, remote, placement)
+    storage.preflight(worker, (storage.region("Combine", e.address, e.nbytes) for e in frames))
     for block, frame in enumerate(frames):
         arena = frame.slice(0, total)
         fields = {name: arena.slice(offsets[name], size) for name, size in sizes.items()}
@@ -420,12 +425,16 @@ def _launch_combine(  # noqa: PLR0913 -- the native launch has four concrete Ten
 
 
 def register_combine(worker, program, binding):
-    return dict(
-        core=program.register(worker, range(1, 31)),
-        exchange=program.exchange.register(worker, binding.transfers.counts),
-    )
+    with registering(worker) as keep:
+        return dict(
+            core=keep(program.register(worker, range(1, 31))),
+            exchange=keep(program.exchange.register(worker, binding.transfers.counts)),
+        )
 
 
 def launch_combine(binding, orch, handles, config, *, dependencies=()):
+    storage.begin_writes(
+        binding.transfers.worker, (storage.region("Combine", e.address, e.nbytes) for e in binding.arenas)
+    )
     ready = binding.transfers.launch(orch, handles["exchange"], config, dependencies=dependencies)
     return _launch_combine(binding, orch, handles["core"], 136, range(80), config, ready)

@@ -88,9 +88,9 @@ def _delivery_arguments(binding, child, kind):
     group = binding["group_ids"][0 if kind == "qr" else 1]
     for value in (child, group, *binding["device_ids"]):
         args.add_scalar(value)
-    rows = binding["qa"]["cores"] if kind == "qr" else (binding["qa"]["cores"][child],)
+    rows = binding["qr_cores"] if kind == "qr" else ()
     if kind == "hidden":
-        rows = (*rows, binding["qkv"]["kv_cores"][child])
+        rows = (binding["qa"]["cores"][child], binding["qkv"]["kv_cores"][child])
     for row in rows:
         for word in pack_core_list(row):
             args.add_scalar(word)
@@ -106,6 +106,7 @@ def prepare(
     rms_epsilon=1e-20,
     window_rms_epsilon=1e-20,
     qa_cores=None,
+    query_cores=None,
     kv_cores=None,
 ):
     """Prepare original MLA dependencies and native pending delivery storage."""
@@ -115,6 +116,12 @@ def prepare(
     kv_cores = core_lists(kv_cores, 10, first_core=20)
     if any(set(qa) & set(kv) for qa, kv in zip(qa_cores, kv_cores, strict=True)):
         raise ValueError("MLA QA normalization and KV projection require disjoint Core groups")
+    query_cores = core_lists(tuple(row[:16] for row in qa_cores) if query_cores is None else query_cores, 16)
+    if any(not set(query) <= set(qa) for query, qa in zip(query_cores, qa_cores, strict=True)):
+        raise ValueError("Query receivers must be in the QA cohort")
+    qr_cores = tuple(
+        query + tuple(core for core in qa if core not in query) for query, qa in zip(query_cores, qa_cores, strict=True)
+    )
     front, qr_gamma = inputs["hc"], inputs["qa_gamma"]
     hc = hc_qa.prepare(
         batch,
@@ -136,7 +143,7 @@ def prepare(
         batch,
         inputs["qkv"],
         device_ids=device_ids,
-        query_cores=tuple(row[:16] for row in hc["cores"]),
+        query_cores=query_cores,
         kv_cores=kv_cores,
         group_id=group_ids[2],
         compensated=bool(inputs.get("compensated_wq_b", False)),
@@ -176,20 +183,24 @@ def prepare(
     )
     delivery = {}
 
-    def gather(name, rows, sources, targets):
-        nbytes = 40 * len(sources)
+    def gather(name, rows, sources, targets, width, starts):
+        nbytes = 40 * width
         addresses, release = allocate_frames(batch, memories, rows, nbytes)
         cleanup.callback(release.pop_all().close)
         tables = []
-        for rank in range(len(targets)):
+        groups = {}
+        for rank, first in enumerate(starts):
             child = rank % 4
             core = rows[child][rank // 4]
             address = addresses[child][rank // 4]
-            tables.append(
-                batch.view(address.tensor((nbytes,), DataType.UINT8), child=child, core=core, address=address)
-            )
-        peers = prepare_sram_peers(batch, name=name, sources=sources, targets=tables)
-        delivery[name] = (targets, peers.endpoints)
+            table = batch.view(address.tensor((nbytes,), DataType.UINT8), child=child, core=core, address=address)
+            groups.setdefault(first, []).append(table)
+            tables.append(table.tensor)
+        if len(tables) != len(targets):
+            raise ValueError("delivery requires one ordered source list per target")
+        for first, group in groups.items():
+            prepare_sram_peers(batch, name=name, sources=sources[first : first + width], targets=group)
+        delivery[name] = (targets, tuple(tables))
 
     def ranked(rows, windows):
         return [windows[r % 4][rows[r % 4][r // 4]] for r in range(4 * len(rows[0]))]
@@ -212,15 +223,24 @@ def prepare(
         kv_cores,
         sources(hc, hc_qa.FIELDS["norm"][0], qa_cores, 1024),
         [x.tensor for x in qkv["activations"]["hidden"]],
+        2,
+        range(0, 80, 2),
     )
     gather(
         "qr",
         query_rows,
         sources(qa, qa_norm.FIELDS["qr_codes"][0], qa_cores, 132),
-        [(base.tensor((10560,), DataType.UINT8)) for base in ranked(query_rows, qkv["allocations"])],
+        [base.tensor((10560,), DataType.UINT8) for base in ranked(query_rows, qkv["allocations"])],
+        80,
+        [0] * 64,
     )
     gather(
-        "query", receivers, sources(qkv, FIELDS["query"][0], query_rows, 8192), ranked(receivers, compact["windows"])
+        "query",
+        receivers,
+        sources(qkv, FIELDS["query"][0], query_rows, 8192),
+        ranked(receivers, compact["windows"]),
+        32,
+        (32 * (receivers[r % 4][r // 4] % 3) for r in range(80)),
     )
     result = Binding(
         worker=worker,
@@ -228,6 +248,7 @@ def prepare(
         cleanup=cleanup,
         hc=hc,
         qa=qa,
+        qr_cores=qr_cores,
         qkv=qkv,
         cache=cache,
         device_ids=tuple(device_ids),
@@ -254,14 +275,17 @@ def prepare(
         front_offsets=dict(residual=0, coefficients=hc_qa.FIELDS["coefficients"][0]),
     )
     for name, shape in (("qr_input", (8, 1280)), ("qr_scales", (8, 40))):
+        operands = [{} for _ in device_ids]
+        for rank, operand in enumerate(qkv["activations"][name]):
+            child = rank % 4
+            core = query_rows[child][rank // 4]
+            start = operand.address
+            operands[child][core] = batch.view(
+                start.tensor(shape, DataType.UINT8), child=child, core=core, address=start
+            )
         result["outputs"][name] = dict(
-            windows=tuple(
-                {
-                    core: (qkv["allocations"][child][core] + FIELDS[name][0]).tensor(shape, DataType.UINT8)
-                    for core in row
-                }
-                for child, row in enumerate(query_rows)
-            ),
+            windows=tuple({core: v.tensor for core, v in row.items()} for row in operands),
+            operands=tuple(operands),
             cores=qkv["query_cores"],
             device_ids=tuple(device_ids),
             layout="qkv_rank_4local_plus_child",

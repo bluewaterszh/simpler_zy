@@ -24,8 +24,10 @@ barrier publishes each row before the four PEs read their assigned data.
 ## Eight-Core pipeline
 
 Ordered rank `r` owns K64 columns `[64*r,64*(r+1))` of BF16 X and WK.
-All eight ranks use Cores 0–7 on child 0, with a separate Group for each
-PE lane. X has 1–8 valid rows padded with zeros to `[128,64]`. WK has
+L2 places all eight ranks on Cores 0–7 of child 0. Standalone calls
+preserve explicit placements or select eight Cores from that child's
+thirty Cores using live input and replica traffic. One local Group
+covers all 32 PEs in rank and PE order. X has 1–8 valid rows padded with zeros to `[128,64]`. WK has
 shape `[128,64]`. The projection generates FP32 `[128,128]` partials.
 Each lane reduces 32 columns of each live row in increasing rank order
 and delivers the reduced rows only to the result owner. A reducer keeps
@@ -37,15 +39,25 @@ Resident delivery gathers either 128 bytes per normalized C1 row and
 rank or one contiguous live slice per C2 shard. C2 supplies four rows,
 so each gather reads 512 of the producer's 1,024 allocated bytes. Each
 of the eight `input_k64` observations includes the full zero tail.
+K verifies the original C2 publication and its ordered endpoint identities
+before uploading any metadata. It rechecks the same image before submission
+and holds the live prefixes through the final consumer callback.
+A later write or replay requires a fresh publication and a new K binding.
 External X bindings cover the complete padded tensor. The same segment
 gather reads only the live rows from each K64 shard. The destination
-allocation supplies the zero-filled tail.
+allocation supplies the zero-filled tail. In the full layer the final C2
+owners write four live rows into the K tile itself. Only the remaining
+124 rows receive a static zero fill.
 
 The result owner exports FP32 partials, BF16 RoPE and output views,
 and `[rows,68]` U8 records. In Indexer mode 2, output aliases RoPE.
 Each PE quantizes its own 32 channels directly with nearest-even FP4.
 Modes 0 and 1 apply the explicit Hadamard transform and scale.
 All modes encode signed zero and round ties to the even E2M1 code.
+For each row, PE `p` keeps the converted M32 group local and selects
+all four bytes of each word with `TUNPACK`. The even channel occupies
+the low nibble. One U8 store writes the 16 bytes at record offset
+`16*p` without reading old data. The scale has its own store at `64+p`.
 An E8M0 exponent of 254 uses the subnormal reciprocal `2^-127`.
 Standalone `key_midpoints` checks the tie behavior and adjacent values.
 The C2 writeback case separately checks direct RoPE midpoints.
@@ -53,8 +65,12 @@ The C2 writeback case separately checks direct RoPE midpoints.
 ## Cache publication
 
 For cache-bound launches, the final Block barrier joins four record
-writers on the result owner. A dependent native transfer fans out each
-row's 64 code bytes and four E8M0 bytes to every replica. Each source
+writers on the result owner. The full layer uses a fourth Group
+rendezvous before every K Core reads its 68-byte source record and
+writes both layouts locally. The fifth rendezvous retires these writes.
+Independent cache callers supply their own replica placements. Their
+dependent native transfer fans out each row's 64 code bytes and four
+E8M0 bytes to every replica. Each source
 interval is read directly by every visible consumer. Only cross-domain
 readers need an explicitly granted GM publication.
 The split and combined layouts use independent 128-row page maps.

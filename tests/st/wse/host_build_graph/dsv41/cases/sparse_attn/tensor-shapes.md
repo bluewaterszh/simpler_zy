@@ -9,7 +9,7 @@ each group has five KV owners. By default, logical `(token, half, lane)` maps to
 `device_ids[token // 2]`, local Core `6 * lane + 3 * (token % 2) + half`.
 An optional `scope_owners` permutation remaps those Cores within each Device.
 Each Device uses 20 Cores with four PEs; the selected model has 30 Cores per Device.
-Each group root (lane 0) returns BF16 `[32,512]`; reconstructed output is `[16,32,512]`.
+Standalone lane 0 returns BF16 `[32,512]` for each group. Reconstructed output is `[16,32,512]`.
 
 | Case | Window | Cache pool | Selected cache | Seed | Comparison |
 | ---- | ------ | ---------- | -------------- | ---- | ---------- |
@@ -22,7 +22,10 @@ Compressed rows store 256 packed E2M1 bytes plus 32 BF16 scales (320 bytes).
 Host preparation resolves static page indices before H2D. The C1 paths and
 `c2_reuse_fa` use [Fetch](../../common/sparse_attn/fetch.cpp) to supply
 lanes 1–4 with local `U8[128,320]` records and one `U32` count each.
-In `l2_c2_full`, attention reads the paged cache directly.
+In [L2](../layers/l2_c2_full/tensor-shapes.md), one primary per active
+segment uses dynamic Scan IDs and the real home-GM pool. An indexed
+transfer shares each read with both halves. The paired lanes decode
+local records. The physical output owner can hold a cache lane.
 
 ## Device storage and arithmetic
 
@@ -33,13 +36,22 @@ A compact chained Q `[32,512]` is packed with device PTO loads/stores into priva
 Each Core decodes up to 128 KV records to BF16 `[128,512]`, with PE p decoding rows
 p, p+4, ... and a native Block barrier publishing them before Shared QK/PV.
 QK uses Shared `TMATMUL` and accumulates 32 K16 panels with `TADD` in order.
-Statistics gather occurs twice over five ranks; root merge gathers four real head rows per
-round and adds ranks 0..4 in order.
+Each rank writes its peak to its own slot in a 640-byte statistics area.
+All five ranks gather peaks. The output owner gathers the other four
+corrected masses and four remote numerator contributions per round.
+It reads its own contribution directly and adds ranks 0 through 4 in order.
 
-The SRAM workspace uses 328512 bytes per participating Core plus 73728 bytes for root gather and output. Query, sink, positions,
-window, records and lengths are separately bound ordinary device Tensors. Workspace metadata
-contains binding flags, dimensions, record counts and the KV layout. Input and workspace owners
-must remain alive through grouped completion; buffers cannot be reused while attention runs.
+The common arithmetic workspace occupies 328384 bytes through the end
+of decoded KV. The output owner needs another 32768 bytes for gathered
+numerators and 32768 bytes for BF16 output at byte 361152. Its workspace
+therefore ends at byte 393920. Fetch callers reserve the full workspace
+and provide separate typed inputs. Other calls append inputs according
+to the actual Block role. Paged workspaces append a 128-byte sink and
+a 512-byte FP32 mask row. Window lanes also retain visibility and any
+remote row list. Active primaries have two 40-byte Endpoints. Temporary
+records and remote IDs occupy disjoint slices of the partial-output area
+before PV. A Block join after decoding protects the subsequent reuse.
+Keep input and workspace ownership until every consumer completes.
 
 One Group spans all four PEs on the 20 participating Cores per Device.
 The local five-Core peer tables preserve each cohort's logical rank order.

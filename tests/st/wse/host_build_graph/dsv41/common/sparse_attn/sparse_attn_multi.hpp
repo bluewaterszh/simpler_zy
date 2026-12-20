@@ -53,7 +53,7 @@ template <class dtype, int HeadDim>
 void sparse_attn_partial_matmul(
     float *local_stat, float *all_stats, float *out_num, dtype *q, const uint8_t *window_pool,
     const uint8_t *cache_pool, const int *positions, int count, int mode, dtype *kv_block, float *sink,
-    ThreadGroups *groups, const uint32_t *pages, uint64_t page_count, uint64_t cache_rows, bool dynamic_selection
+    ThreadGroups *groups, unsigned root, const float *mask_row, bool dynamic_selection
 ) {
     static_assert(sizeof(dtype) == 2, "Cube baseline requires FP16/BF16 storage");
     static_assert(HeadDim > 0 && HeadDim % 64 == 0, "HeadDim must be a multiple of 64");
@@ -134,7 +134,7 @@ void sparse_attn_partial_matmul(
 
     alignas(128) float mask[kHeads * kKeysPerBlock];
     alignas(128) float reduce_stage[kHeads * kKeysPerBlock];
-    alignas(128) float row_stage[kHeads];
+    alignas(128) float row_stage[kHeads] = {};
     gmScore gReduce(reduce_stage);
     gmExpRow gExp(row_stage);
     itMask mask_iter(mask);
@@ -142,12 +142,10 @@ void sparse_attn_partial_matmul(
 
     const unsigned pe = get_pe_id();
     if (count < 0 || count > kKeysPerBlock) __builtin_trap();
-    const bool paged = mode == 3;
     for (int key_slot = pe; key_slot < kKeysPerBlock; key_slot += 4) {
         dtype *dst = kv_block + key_slot * HeadDim;
         const int slot = key_slot;
         const int position = slot < count ? (mode == 2 ? 0 : positions[slot]) : -1;
-        if (paged && slot < count && position < 0) __builtin_trap();
         const bool valid = slot < count && (mode == 2 || position >= 0);
         if (!valid) {
             if (dynamic_selection) {
@@ -159,12 +157,7 @@ void sparse_attn_partial_matmul(
                 }
             }
         } else {
-            uint64_t row = mode == 2 ? slot : position;
-            if (paged) {
-                if (row / 128 >= page_count) __builtin_trap();
-                row = 128ull * pages[row / 128] + row % 128;
-                if (row >= cache_rows) __builtin_trap();
-            }
+            const uint64_t row = mode == 2 ? slot : position;
             const uint8_t *record = mode == 0 ? window_pool + row * kWindowRecord : cache_pool + row * kCacheRecord;
             if (mode == 0) decode_window(record, dst);
             else decode_cache(record, dst);
@@ -173,14 +166,16 @@ void sparse_attn_partial_matmul(
     // All 128 KV rows are now visible to every PE before QK/PV.  The QK-B
     // Shared tile and PV-V Local tile are then TLOADed from this staging
     // block; a decoded Vec tile cannot be a TMATMUL B operand directly.
+    pipe_sync();
     groups[pe].block.sync();
-    for (int key_slot = 0; key_slot < kKeysPerBlock; ++key_slot) {
-        const int slot = key_slot;
-        const bool valid = slot < count && (mode == 2 || paged || positions[slot] >= 0);
-        for (int head = 0; head < kHeads; ++head) {
-            mask[head * kKeysPerBlock + key_slot] = valid ? 0.0f : -__builtin_inff();
+    if (!mask_row)
+        for (int key_slot = 0; key_slot < kKeysPerBlock; ++key_slot) {
+            const int slot = key_slot;
+            const bool valid = slot < count && (mode == 2 || positions[slot] >= 0);
+            for (int head = 0; head < kHeads; ++head) {
+                mask[head * kKeysPerBlock + key_slot] = valid ? 0.0f : -__builtin_inff();
+            }
         }
-    }
     itK gIterK(kv_block);
     itV gIterV(kv_block);
 
@@ -205,18 +200,22 @@ void sparse_attn_partial_matmul(
     }
 
     TMULS(scores, scores, 1.0f / 22.627416997969522f);  // 1/sqrt(512)
-    auto maskView = mask_iter(0, 0);
     tileScore maskTile;
-    TLOAD(maskTile, maskView);
+    if (mask_row) {
+        VecTileM16<float, 1, kKeysPerBlock> row;
+        global_tensor<const float, RowMajor<1, kKeysPerBlock>> source(mask_row);
+        TLOAD(row, source);
+        TCOLEXPAND(maskTile, row);
+    } else {
+        auto maskView = mask_iter(0, 0);
+        TLOAD(maskTile, maskView);
+    }
     TADD(scores, scores, maskTile);
 
-    // Each PE owns eight real heads. Publish one 32-head vector per rank;
-    // gather_rows copies this PE's eight floats from each peer into all_stats.
     constexpr uint32_t stat_prefix[] = {0, 128, 256, 384, 512, 640};
-    auto gather_stats = [&]() {
-        exchange::gather_rows(
-            groups[pe].lane, pe, 1, stat_prefix, reinterpret_cast<const uint8_t *>(local_stat),
-            reinterpret_cast<uint8_t *>(all_stats), -1
+    auto gather_stats = [&](int recipient) {
+        exchange::allgather_inplace(
+            groups[pe].lane, pe, stat_prefix, reinterpret_cast<uint8_t *>(all_stats), recipient
         );
     };
     auto load_rank_stats = [&](HeadStats &values, unsigned rank) {
@@ -228,7 +227,7 @@ void sparse_attn_partial_matmul(
     TSTORE(gReduce, reduce);
     for (unsigned r = 0; r < 8; ++r)
         local_stat[8 * pe + r] = reduce_stage[r * kKeysPerBlock];
-    gather_stats();
+    gather_stats(-1);
     // Each lane rounds weights relative to the peak through its own rank, including the sink.
     alignas(128) float peak[kHeads] = {};
     alignas(128) float final_peak[kHeads] = {};
@@ -256,10 +255,11 @@ void sparse_attn_partial_matmul(
     alignas(128) float correction[kHeads];
     // Rescale each lane's mass and numerator into the final peak's units.
     gmExpRow correction_mem(correction);
-    for (unsigned r = 0; r < kHeads; ++r)
-        correction[r] = peak[r] - final_peak[r];
-    ExpRow relative_peak;
-    TLOAD(relative_peak, correction_mem);
+    ExpRow relative_peak, prefix_exp, final_exp;
+    gmExpRow prefix_source(peak), final_source(final_peak);
+    TLOAD(prefix_exp, prefix_source);
+    TLOAD(final_exp, final_source);
+    TSUB(relative_peak, prefix_exp, final_exp);
     TEXP(relative_peak, relative_peak);
     TSTORE(correction_mem, relative_peak);
     for (unsigned r = 0; r < 8; ++r) {
@@ -267,29 +267,30 @@ void sparse_attn_partial_matmul(
         mass *= correction[r];
         local_stat[8 * pe + r] = mass;
     }
-    gather_stats();
-    for (unsigned r = 0; r < kHeads; ++r)
-        row_stage[r] = r < 8 ? sink[r] - final_peak[r] : 0.0f;
-    ExpRow sink_mass;
-    TLOAD(sink_mass, gExp);
-    TEXP(sink_mass, sink_mass);
-    TSTORE(gExp, sink_mass);
-    HeadStats sum;
-    TEXPANDS(sum, 0.0f);
-    // Add ranks in order to preserve the FP32 accumulation before adding sink.
-    for (unsigned rank = 0; rank < 5; ++rank) {
-        HeadStats values;
-        load_rank_stats(values, rank);
-        TADD(sum, sum, values);
+    gather_stats(static_cast<int>(root));
+    if (groups[pe].lane.rank() == root) {
+        HeadStats active_sink;
+        TLOAD(active_sink, sink_mem);
+        gmHeadStats sink_mass_mem(row_stage);
+        TSTORE(sink_mass_mem, active_sink);
+        ExpRow sink_mass;
+        TLOAD(sink_mass, gExp);
+        TSUB(sink_mass, sink_mass, final_exp);
+        TEXP(sink_mass, sink_mass);
+        TSTORE(gExp, sink_mass);
+        HeadStats sum;
+        TEXPANDS(sum, 0.0f);
+        for (unsigned rank = 0; rank < 5; ++rank) {
+            HeadStats values;
+            load_rank_stats(values, rank);
+            TADD(sum, sum, values);
+        }
+        HeadStats denominator;
+        TLOAD(denominator, sink_mass_mem);
+        TADD(denominator, denominator, sum);
+        gmHeadStats shared(local_stat + 8 * pe);
+        TSTORE(shared, denominator);
     }
-    gmHeadStats sink_mass_mem(row_stage);
-    HeadStats denominator;
-    TLOAD(denominator, sink_mass_mem);
-    TADD(denominator, denominator, sum);
-    TSTORE(sink_mass_mem, denominator);
-    // Preserve scalar SRAM publication for the peer PEs in the merge.
-    for (unsigned r = 0; r < 8; ++r)
-        local_stat[8 * pe + r] = row_stage[r];
     gmRow scale_mem(correction);
     TLOAD(scale, scale_mem);
     tileP probability;

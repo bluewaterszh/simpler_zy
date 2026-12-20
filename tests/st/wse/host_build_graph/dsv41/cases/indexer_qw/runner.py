@@ -40,19 +40,18 @@ def deploy(worker, inputs, built, work, device_ids, chip_level, remap):
     scan, plan = indexer_qw.prepare_scan(
         worker, projection, memories, device_ids=device_ids, global_offset=projection.next_global_offset
     )
-    registration = projection.register(built, build_dir=work / "transport")
-    handles = built.exchange.register(worker, plan.counts, kernel_id=plan.kernel_id)
+    registration = projection.register(built, build_dir=work / "transport", delivery_plan=plan)
     config = CallConfig()
     config.enable_chip_swimlane = chip_level
     config.output_prefix = str(work / "capture")
 
     def launch(orch, _args, _config):
-        ready = projection.launch_into(orch, registration, config)
-        return plan.launch(orch, handles, config, dependencies=ready)
+        return projection.launch_into(orch, registration, config)
 
-    completion = worker.submit(launch)
+    plan.validate()
+    completion = projection.submit(registration, launch, readers=plan.images)
     completion.wait(timeout=1800)
-    check_projection(Path(config.output_prefix), device_ids, scan=True)
+    check_projection(Path(config.output_prefix), device_ids, scan=True, binding=projection)
     queries = indexer_qw.local_scan_q(scan["scan_q"])
     weights = indexer_qw.local_scan_weights(scan["scan_weights"])
     outputs = dict(
@@ -60,7 +59,7 @@ def deploy(worker, inputs, built, work, device_ids, chip_level, remap):
         scan_weights=np.stack([read(worker, e, "bf16", (1, 32)) for e in weights]),
     )
     if inputs.get("observe_rope"):
-        endpoint = projection.q_binding.fields[0, "destination"].slice(
+        endpoint = projection.q_binding.fields[0, "source"].slice(
             operands["q_inputs"]["phase_stride"] + 64, 32 * 128 * 2
         )
         outputs["query_rope"] = read(worker, endpoint, "bf16", (1, 32, 128))
@@ -81,8 +80,6 @@ def deploy(worker, inputs, built, work, device_ids, chip_level, remap):
     )
     (work / "indexer.json").write_text(json.dumps(ledger, indent=2) + "\n")
     registration.retire(completion)
-    for handle in handles.values():
-        worker.unregister(handle)
     return outputs
 
 

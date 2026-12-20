@@ -27,6 +27,7 @@ from ...operators.mla_prolog import program as mla_program
 from ...operators.sparse_attn import program as attention
 from ...operators.wo_input import program as input_program
 from ...operators.wo_projection import program as projection_program
+from ..retirement import Calls
 from ..sources import ENGRAM_LAYERS
 from .kernels.orchestration import deploy as binding_api
 from .kernels.orchestration.deploy import (
@@ -41,6 +42,8 @@ __all__ = [
     "build",
     "build_backbone",
     "create_binding",
+    "compile_children",
+    "checked_children",
     "prepare",
     "compile",
     "launch",
@@ -66,11 +69,16 @@ class Binding:
     capture_prefix: str = ""
     stage_placements: dict = field(default_factory=dict)
 
+    calls: Calls = field(init=False, repr=False)
+
+    def __post_init__(self):
+        self.calls = Calls(self.worker)
+
     def config_for(self, name):
         return stage_config(self, name)
 
-    def complete(self, run, *, registrations=()):
-        return complete(self, run, registrations=registrations)
+    def complete(self, run, *, registrations=(), retry_timeout=False):
+        return complete(self, run, registrations=registrations, retry_timeout=retry_timeout)
 
     @property
     def completion(self):
@@ -184,7 +192,9 @@ def wo_weights(root):
     )
 
 
-def prepare_input_window(binding, inputs, *, window_rms_epsilon=1e-20):
+def prepare_input_window(
+    binding, inputs, *, window_rms_epsilon=1e-20, group_ids=FRONT_GROUPS, query_cores=None, kv_cores=None
+):
     if inputs["options"].get("input_layout", "sharded") != "sharded":
         raise ValueError("hc_qa supports only the sharded input layout on the 120-core runtime")
     front = mla_program.prepare(
@@ -192,7 +202,9 @@ def prepare_input_window(binding, inputs, *, window_rms_epsilon=1e-20):
         inputs,
         device_ids=binding.device_ids,
         batch=binding.batch,
-        group_ids=FRONT_GROUPS,
+        group_ids=group_ids,
+        query_cores=query_cores,
+        kv_cores=kv_cores,
         rms_epsilon=1e-20,
         window_rms_epsilon=window_rms_epsilon,
     )
@@ -200,7 +212,7 @@ def prepare_input_window(binding, inputs, *, window_rms_epsilon=1e-20):
     return front
 
 
-def prepare_output_ffn(binding, inputs, front, attention):
+def prepare_output_ffn(binding, inputs, front, attention, *, wo_input_placement=None, hc_inputs=None):
     """Reserve the shared output chain from pending or completed native inputs."""
     worker, devices, stages = binding.worker, binding.device_ids, binding.stages
     options = inputs["options"]
@@ -208,7 +220,7 @@ def prepare_output_ffn(binding, inputs, front, attention):
     packed = stages["wo_input"] = input_program.prepare(
         worker,
         dict(attention=attention, rotation=rotation),
-        placement=binding.stage_placements.get("wo_input"),
+        placement=binding.stage_placements.get("wo_input", wo_input_placement),
         device_ids=devices,
         batch=binding.batch,
     )
@@ -220,13 +232,11 @@ def prepare_output_ffn(binding, inputs, front, attention):
         batch=binding.batch,
         pending=packed,
     )
+    if hc_inputs is None:
+        hc_inputs = dict(front_frames=dict(front["hc_frames"], windows=front["hc"]["allocations"]))
     mixed = stages["hc_ffn"] = hc_program.prepare(
         worker,
-        dict(
-            front_frames=dict(front["hc_frames"], windows=front["hc"]["allocations"]),
-            projection=projected,
-            native_root=options["native_root"],
-        ),
+        dict(hc_inputs, projection=projected, native_root=options["native_root"]),
         placement=binding.stage_placements.get("hc_ffn"),
         device_ids=devices,
         batch=binding.batch,
@@ -307,7 +317,7 @@ def _bind_graph(binding, inputs):
     return binding_api.prepare(binding)
 
 
-def _children(built, *, include_front):
+def compile_children(built, *, include_front):
     options = dict(platform=built.platform, pto_isa_root=built.pto_isa_root)
     root, children = built.build_dir, []
     if include_front:
@@ -331,29 +341,43 @@ def _children(built, *, include_front):
     return children
 
 
-def _compile(built, bindings, *, front_headers=()):
+def checked_children(children):
+    """Deduplicate the actual Core ABI and binary by submitted function ID."""
     import ctypes  # noqa: PLC0415
 
+    from simpler.task_interface import ArgDirection  # noqa: PLC0415
+
+    unique = {}
+    fingerprints = {}
+    signatures = {}
+    for child_id, child in children:
+        if type(child_id) is not int or not 0 <= child_id < 2048:
+            raise ValueError("native child ID outside the Chip callable range")
+        if not 0 <= child.sig_count <= 32:
+            raise ValueError(f"native child ID {child_id} exceeds the Core argument limit")
+        signature = tuple(child.sig(i) for i in range(child.sig_count))
+        scalars = signature.count(ArgDirection.SCALAR)
+        if scalars > 16:
+            raise ValueError(f"native child ID {child_id} exceeds the Core scalar limit")
+        if ArgDirection.SCALAR in signature[: child.sig_count - scalars]:
+            raise ValueError(f"native child ID {child_id} requires Tensor arguments before scalars")
+        image = ctypes.string_at(child.buffer_ptr(), child.buffer_size())
+        if child_id in unique and (fingerprints[child_id] != image or signatures[child_id] != signature):
+            raise ValueError(f"native child ID {child_id} has different ABI or binary")
+        unique.setdefault(child_id, child)
+        fingerprints[child_id] = image
+        signatures[child_id] = signature
+    return sorted(unique.items())
+
+
+def _compile(built, bindings, *, front_headers=()):
     from simpler.task_interface import ChipCallable  # noqa: PLC0415
 
     from simpler_setup.kernel_compiler import KernelCompiler  # noqa: PLC0415
 
     root = built.build_dir
     root.mkdir(parents=True, exist_ok=True)
-    children = _children(built, include_front=bool(front_headers))
-    unique = {}
-    fingerprints = {}
-    signatures = {}
-    for child_id, child in children:
-        if child.sig_count > 32:
-            raise ValueError(f"native child ID {child_id} exceeds the Core argument limit")
-        image = ctypes.string_at(child.buffer_ptr(), child.buffer_size())
-        signature = tuple(child.sig(i) for i in range(child.sig_count))
-        if child_id in unique and (fingerprints[child_id] != image or signatures[child_id] != signature):
-            raise ValueError(f"native child ID {child_id} has different ABI or binary")
-        unique.setdefault(child_id, child)
-        fingerprints[child_id] = image
-        signatures[child_id] = signature
+    children = checked_children(compile_children(built, include_front=bool(front_headers)))
     header = bindings.generate(root, namespace="l0_bindings")
     includes = [str(header.parent)]
     if front_headers:
@@ -381,7 +405,7 @@ def _compile(built, bindings, *, front_headers=()):
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=binary,
-        children=sorted(unique.items()),
+        children=children,
     )
 
 
@@ -413,11 +437,16 @@ def launch(worker, handle, binding, config=None):
     )
 
 
-def complete(binding, run, *, registrations=()):
+def complete(binding, run, *, registrations=(), retry_timeout=False):
     binding.runs.append(run)
-    run.wait(timeout=1200)
-    for handle in registrations:
-        binding.worker.unregister(handle)
+    try:
+        run.wait(timeout=1200)
+    except TimeoutError:
+        if not retry_timeout or run.finalized:
+            raise
+        run.wait()
+    binding.calls.completed = (*binding.calls.completed, run)
+    binding.calls.retire(*registrations)
     return run
 
 
@@ -430,6 +459,7 @@ def stage_config(binding, name):
 
 def _submit(binding, callable_, name=None):
     handle = binding.worker.register(callable_)
+    binding.calls.keep(handle)
     run = launch(binding.worker, handle, binding, stage_config(binding, name))
     return complete(binding, run, registrations=(handle,))
 
@@ -466,8 +496,11 @@ def _engram(binding, inputs):
             )
         )
         handle = binding.worker.register(built)
+        binding.calls.keep(handle)
         completion = complete(
-            binding, stage.launch(handle, config=stage_config(binding, "engram")), registrations=(handle,)
+            binding,
+            stage.launch(handle, config=stage_config(binding, "engram"), calls=binding.calls),
+            registrations=(handle,),
         )
     residual = stage.resident_output(completion)
     binding.outputs["engram_y"] = residual["endpoints"]
@@ -505,6 +538,7 @@ def input_window(binding, inputs, *, attention_frames=None, window_rms_epsilon=1
         front, descriptor.platform, build_dir=binding.build_dir / "front", pto_isa_root=binding.pto_isa_root
     )
     handle = mla_program.register(binding.worker, callable_)
+    binding.calls.keep(handle)
     run = mla_program.launch(binding.worker, handle, front, stage_config(binding, "front"))
     complete(binding, run, registrations=(handle,))
     return front
@@ -546,9 +580,10 @@ def _combine(binding, inputs):
         )
         handles = ffn_program.register_combine(binding.worker, built, combined)
         config = stage_config(binding, "combine")
+        binding.calls.keep(*(h for group in handles.values() for h in group.values()))
         complete(
             binding,
-            binding.worker.submit(
+            binding.calls.submit(
                 lambda orch, _args, _config: ffn_program.launch_combine(combined, orch, handles, config)
             ),
             registrations=tuple(handle for group in handles.values() for handle in group.values()),

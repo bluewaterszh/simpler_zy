@@ -18,12 +18,13 @@ from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_search import dequant, position_scores
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
+    check_cache_readers,
     check_retrieval_registration,
     verify_full_scan,
 )
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache, bind_main_cache
-from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import RetrievalMode, deploy
-from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import build_program
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import RetrievalMode
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import build_program, launch, prepare
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from . import application
@@ -60,7 +61,7 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
     devices = tuple(st_device_ids)
     assert st_platform == "wsesim" and len(devices) == 4
     program = build_program(tmp_path / "build", pto_isa_root=None)
-    check_retrieval_registration(program.scan)
+    check_retrieval_registration(program)
     worker = Worker(level=3, platform=st_platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0)
     views = {}
     try:
@@ -103,13 +104,14 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
                 bound_inputs = dict(inputs, main_cache=main, index_cache=pages)
                 global_offset = 0x100000000
                 with pytest.raises(ValueError, match="page table"):
-                    deploy(worker, dict(bound_inputs, start=131064), mode=RetrievalMode.C2, device_ids=devices)
-            deployment = deploy(
+                    prepare(worker, dict(bound_inputs, start=131064), mode=RetrievalMode.C2, device_ids=devices)
+            deployment = prepare(
                 worker, bound_inputs, mode=RetrievalMode.C2, device_ids=devices, global_offset=global_offset
             )
             assert "selection_fa" not in deployment.outputs
+            assert not deployment.fixed_writes
             assert ("candidate_blocks" in deployment.outputs) == (inputs["ratio"] == 1)
-            handles = program.register(worker, deployment)
+            handle = worker.register(program)
             previous = {}
             evidence = []
             for generation in range(2):
@@ -117,11 +119,21 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
                 config.enable_chip_swimlane = chip_level
                 config.output_prefix = str(tmp_path / f"run_{generation}")
 
-                def launch(orch, _args, _config):
-                    deployment.launch(orch, handles, config)
-
-                worker.submit(launch).wait(timeout=2400)
+                launch(worker, handle, deployment, config).wait(timeout=2400)
                 evidence.append(verify_full_scan(worker, deployment))
+                if case == "fixed_batch":
+                    pool = deployment.outputs["compressed_pool"]
+                    check_cache_readers(
+                        worker,
+                        (
+                            (
+                                worker.device_memory(worker_id=child).get_base_addr(memory="global")
+                                + pool["global_offset"],
+                                pool["nbytes"],
+                            )
+                            for child in range(4)
+                        ),
+                    )
                 for name, endpoints in deployment.output_addresses.items():
                     if not endpoints or (name == "scan_scores" and not inputs.get("observe_scores")):
                         continue
@@ -137,6 +149,8 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
                 previous = {
                     name: {owner: value.copy() for owner, value in fields.items()} for name, fields in views.items()
                 }
+            worker.unregister(handle)
+            deployment.batch.close()
             (tmp_path / "evidence.json").write_text(
                 json.dumps(dict(case=case, generations=2, evidence=evidence), indent=2) + "\n"
             )

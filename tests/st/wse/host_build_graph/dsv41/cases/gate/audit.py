@@ -14,12 +14,21 @@ from ..common.native_validation import read
 from ..common.role_frames import Audit
 
 
+def _scoring(binding, sources):
+    scoring = [binding["plans"][r] for r in binding["scores"]]
+    assert len(set(binding["scores"])) == len(scoring) == 80
+    if sources:
+        places = {(source.child, source.core) for source in sources}
+        assert sum("x" not in p.sizes for p in scoring) == len(places), "Gate skipped a local Xffn owner"
+    return scoring
+
+
 def audit(binding, calls, records=None):
     check = Audit(binding)
     plans = binding["plans"]
     cap = binding["capacity"]
-    scoring = [plans[r] for r in binding["scores"]]
     sources = binding["sources"]
+    scoring = _scoring(binding, sources)
     xs = [p.endpoint("x") if "x" in p.sizes else sources[i] for i, p in enumerate(scoring)]
     scores = [p.endpoint("scores") for p in scoring]
     selected = [p.endpoint("selection") for p in scoring[:8]]

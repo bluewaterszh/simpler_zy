@@ -14,11 +14,10 @@ from dataclasses import dataclass
 import numpy as np
 from simpler.task_interface import TaskArgs, TensorArgType
 
+from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
 from tests.st.wse.host_build_graph.dsv41.common import host_binding
 from tests.st.wse.host_build_graph.dsv41.common.deployment import pack_core_list, place_blocks
-from tests.st.wse.host_build_graph.dsv41.common.exchange import (
-    native as exchange,
-)
+from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import encode_bf16
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import (
     Endpoint,
@@ -31,6 +30,7 @@ CORES = 120
 
 @dataclass
 class Binding:
+    worker: object
     arguments: tuple
     fields: dict
     peers: object
@@ -40,6 +40,7 @@ class Binding:
     next_global_offset: int
 
     def launch(self, orch, handles, publication_handles, config, *, dependencies=()):
+        storage.check_tasks(self.worker, self.arguments)
         ready = self.publication.launch(orch, publication_handles, config, dependencies=dependencies)
         arguments = [host_binding.invocation_args(blueprint, ready) for blueprint in self.arguments]
         return (orch.submit_next_level_group(handles[30], arguments, config, workers=list(range(4))),)
@@ -93,6 +94,7 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
             )
             offset += (size + 63) // 64 * 64
     host_binding.validate(memories, devices, live=live, writes=writes)
+    storage.preflight(worker, (storage.region(name, ep.address, ep.nbytes) for name, ep in writes))
     fields = {}
     for rank, width in enumerate(widths):
         child, core, _ = placement[rank]
@@ -154,6 +156,7 @@ def prepare(worker, inputs, *, memories=None, device_ids=(0, 1, 2, 3), global_of
             args.add_scalar(word)
         arguments.append(args)
     return Binding(
+        worker,
         tuple(arguments),
         fields,
         peers,

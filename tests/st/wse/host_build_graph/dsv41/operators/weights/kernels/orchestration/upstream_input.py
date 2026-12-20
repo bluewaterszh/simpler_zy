@@ -15,6 +15,8 @@ from .....common.tensor_transfer import Endpoint
 
 
 def validate_source(worker, source):
+    if source.get("worker", worker) is not worker:
+        raise ValueError("normalized-X source belongs to another Worker")
     if source.get("shape") != [8, 5120] or source.get("dtype") != "bf16":
         raise ValueError("weights source requires BF16 [8,5120]")
     stage = source.get("producer_stage")

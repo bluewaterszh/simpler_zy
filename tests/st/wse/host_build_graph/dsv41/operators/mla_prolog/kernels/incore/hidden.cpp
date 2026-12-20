@@ -16,10 +16,9 @@ extern "C" void kernel_entry(int64_t *args) {
     pipe_sync();
     barrier.sync();
     if (owner >= 80) {
-        const unsigned rank = owner - 80;
         auto *target = mla_address(args[0]);
         auto hidden = [&](unsigned shard, uint64_t bytes) {
-            const auto &source = sources[2 * rank + shard];
+            const auto &source = sources[shard];
             if (!source.sram_visible || source.extent < bytes) __builtin_trap();
             return reinterpret_cast<const uint8_t *>(source.sram);
         };

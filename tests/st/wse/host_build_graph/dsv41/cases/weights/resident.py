@@ -20,16 +20,15 @@ from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.mhc import fixture
-from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_arenas, check_endpoint, check_launches
+from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint
 from tests.st.wse.host_build_graph.dsv41.cases.hc_qa import golden as hc_golden
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import encode_bf16
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program as hc_program
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa.kernels.orchestration.layout import ARENA_BYTES, FIELDS
 from tests.st.wse.host_build_graph.dsv41.operators.weights import program
-from tests.st.wse.host_build_graph.dsv41.operators.weights.kernels.orchestration import layout as L
 
 from . import golden
-from .runner import _check_reduction, _outputs, _read, compare
+from .runner import _check_arenas, _check_launches, _check_reduction, _outputs, _read, compare
 
 
 def _config(work, name, chip_level):
@@ -64,8 +63,8 @@ def _source(worker, endpoints):
 def _placement(binding, deployment):
     records = []
     endpoints = binding.output_endpoints["norm"]
-    regions = deployment.transfers.region_binding.regions
-    assert len(regions) == 80
+    regions = {r.member: r for r in deployment.transfers.region_binding.regions}
+    missing = set()
     for rank in range(80):
         endpoint = endpoints[rank]
         child, core = deployment.placement[rank]
@@ -77,7 +76,13 @@ def _placement(binding, deployment):
         assert endpoint.address.base == binding.arenas[rank].base + FIELDS["norm"][0]
         assert endpoint.nbytes == FIELDS["norm"][1] == 1024
         assert deployment.device_ids[child] == binding["device_ids"][child]
-        assert regions[rank].endpoint == endpoint
+        target = deployment.inputs[rank]
+        check_endpoint(deployment.worker, target, deployment.device_ids, child, core)
+        if (child, core) == (endpoint.child, endpoint.core):
+            assert target == endpoint
+        else:
+            missing.add(rank)
+            assert regions[rank].endpoint == endpoint
         view = deployment.worker.device_memory(worker_id=child)
         source = view.get_base_addr(deviceid=endpoint.device_id, coreid=endpoint.core)
         assert source.identity == endpoint.address.identity
@@ -99,14 +104,16 @@ def _placement(binding, deployment):
                     device=deployment.device_ids[child],
                     child=child,
                     core=core,
-                    field="xp",
-                    field_offset=L.XP,
-                    address=deployment.addresses[rank].base + L.XP,
+                    field="norm",
+                    field_offset=target.address.base
+                    - deployment.worker.device_memory(worker_id=child).get_base_addr(coreid=core).base,
+                    address=target.address.base,
                     bytes=1024,
                 ),
                 route="local_sram" if child == endpoint.child else "peer_device_sram",
             )
         )
+    assert set(regions) == missing
     assert sum(record["route"] == "local_sram" for record in records) == 40
     assert sum(record["route"] == "peer_device_sram" for record in records) == 40
     assert [sum(record["consumer"]["device"] == device for record in records) for device in deployment.device_ids] == [
@@ -116,13 +123,15 @@ def _placement(binding, deployment):
 
 
 def _check_consumer(worker, deployment, source_payloads, expected):
-    for rank, address in enumerate(deployment.addresses):
-        assert _read(worker, address + L.XP, 1024) == source_payloads[rank]
+    for rank, ep in enumerate(deployment.inputs):
+        assert _read(worker, ep.address, 1024) == source_payloads[rank]
     _check_reduction(worker, deployment)
     actual = _outputs(deployment)["weights"]
     compare(actual, expected, exact=True)
     assert deployment.transfers is not None
-    assert deployment.transfers.region_binding.publications == (None,) * 80
+    assert deployment.transfers.region_binding.publications == (None,) * len(
+        deployment.transfers.region_binding.regions
+    )
     return dict(
         result_sha256=_digest(actual.tobytes()),
         full_reduction_replicas=1,
@@ -196,21 +205,21 @@ def _generation(
     # Successful Host readback after prepare requires producer fence cleanup.
     assert _read_source(worker, endpoints)[0] == payloads
     if rows is not None:
-        check_arenas(deployment, rows, members)
+        _check_arenas(deployment, rows, members)
         for owner, _, destination, _ in deployment.transfers.receivers:
             rank = members.index(owner)
             child, core = deployment.placement[rank]
             check_endpoint(worker, destination, device_ids, child, core)
-            assert destination.address == deployment.addresses[rank] + L.XP
+            assert destination == deployment.inputs[rank]
     placement = _placement(binding, deployment)
-    assert deployment.outputs["weights"] == [(37, L.RESULT, 512)]
+    assert deployment.owner == 37 and deployment.weight.nbytes == 512
     addresses = [address.base for address in deployment.addresses]
     if previous_addresses is not None:
         assert addresses == previous_addresses
     completion = deployment.launch(entry, config=consumer_config)
     completion.wait(timeout=600)
     if rows is not None:
-        check_launches(consumer_config, entry, rows, [20] * 3, group_devices=device_ids)
+        _check_launches(consumer_config, entry, rows, device_ids)
     checks = _check_consumer(worker, deployment, payloads, expected)
     assert _read_source(worker, endpoints)[0] == payloads
     binding["batch"].close()

@@ -65,3 +65,11 @@ the quantization basis. It reads the compressed pool and table, the eight
 candidate headers and split records. The independent CPU reference still
 reads the combined K replicas and the combined page table. The checks include the [L20 FP4 limits](../l20_c1_full/tensor-shapes.md#precision-and-handoff).
 The L24 archive records the actual predecessor reads and execution digests.
+
+The resident reader verifies every candidate against the same live L20
+publication before preparing the front and again at Scan binding. A changed
+endpoint or a stale completion invalidates the borrow. Joint preparation
+validates both Scan and Fetch layouts, registers the fixed Fetch workspace,
+and completes Scan initialization before uploading the deferred Fetch
+inputs. A failure discards the new preparation. The original L20 owner
+retains the published cache on a confirmed rejection.

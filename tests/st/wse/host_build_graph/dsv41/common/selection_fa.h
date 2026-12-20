@@ -8,21 +8,20 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+
 #pragma once
-#include "exchange/rows.h"
+#include "exchange/indexed_rows.h"
 
 namespace dsv41 {
-// Query stripes are three columns of five Cores. Only rank zero owns a source header.
-inline void publish_selection_fa(
-    const peer::Group &group, const wse::BlockGroup &block, unsigned pe, uint64_t root_address, uint8_t *local
-) {
-    constexpr uint32_t bytes = 513 * sizeof(int32_t);
-    constexpr uint32_t prefix[16] = {0,     bytes, bytes, bytes, bytes, bytes, bytes, bytes,
-                                     bytes, bytes, bytes, bytes, bytes, bytes, bytes, bytes};
-    if (!group.rank()) block.sync();
-    const uint64_t sources[15] = {root_address};
-    auto *root = reinterpret_cast<uint8_t *>(root_address);
-    const peer::Group lane{root, bytes, group.rank(), group.size(), sources, group.barrier};
-    exchange::gather_rows(lane, pe, 1, prefix, root, local, -1, 10);
+// C1 readers keep a complete, ordered header in each of their ten fixed slots.
+inline void publish_selection_fa(const wse::Group &group, unsigned pe, const peer::Endpoint *destinations) {
+    pipe_sync();
+    group.sync();
+    if (destinations) {
+        auto *local = exchange::range(destinations[0], 0, 2052);
+        exchange::gather_segment(pe, local, destinations[1], 0, 2052);
+    }
+    pipe_sync();
+    group.sync();
 }
 }  // namespace dsv41

@@ -8,26 +8,11 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "../../../../common/core_placement.h"
-#include <vector>
+#include "deploy.h"
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &a) {
-    return {.expected_arg_count = 2 * a.scalar<unsigned>(0) + 3 + dsv41::CoreListWords};
+    return {.expected_arg_count = static_cast<int>(dsv41::q::Fields * a.scalar<unsigned>(0) + dsv41::q::Scalars)};
 }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
-    const dsv41::CoreList cores(a, 3);
-    const unsigned count = a.scalar<unsigned>(0), stage = a.scalar<unsigned>(1);
-    if (!count || count > 30) __builtin_trap();
-    std::vector<CoreTaskArgs> blocks(count);
-    WseLaunchSpec launch;
-    launch.thread_num = 4;
-    for (unsigned block = 0; block < count; ++block) {
-        blocks[block].add_inout(a.tensor(2 * block).ref());
-        blocks[block].add_input(a.tensor(2 * block + 1).ref());
-        blocks[block].add_scalar(stage);
-        launch.placement.emplace_back(cores.core_at(block));
-        launch.block_args.push_back(&blocks[block]);
-    }
-    CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(count);
-    rt_submit_wse_task(a.scalar<unsigned>(2), invocation, launch);
+    dsv41::orchestration::Composition graph;
+    dsv41::q::deploy(graph, a);
 }

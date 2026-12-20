@@ -39,10 +39,10 @@ FIELDS = (
 ROLES = {rank: (slot, lane) for slot, members in enumerate(EXPERT_UP) for lane, rank in enumerate(members)}
 
 
-def _score_blocks(owners, sources, fixed):
+def _score_blocks(owners, sources):
     if not sources:
         return tuple(range(80))
-    available = set(range(80 if fixed else 120))
+    available = set(range(len(owners)))
     blocks = [None] * 80
     for score, source in enumerate(sources):
         rank = owners.index(30 * source.child + source.core)
@@ -117,7 +117,7 @@ def prepare(batch, inputs, device_ids, placement, pending):
     q, s = inputs["external_mx"]
     local = inputs["xffn"]
     sources = _sources(local, batch, device_ids, pending)
-    scores = _score_blocks(owners, sources, placement is not None)
+    scores = _score_blocks(owners, sources)
     plans = tuple(Frame(FIELDS) for _ in owners)
     words = list(owners)
     for rank, plan in enumerate(plans):

@@ -19,6 +19,7 @@ from simpler.task_interface import CallConfig, DataType
 from .....common import host_binding
 from .....common.deployment import FA_GROUPS, require_die
 from .....common.exchange.native import upload
+from .....common.fixed_global_regions import reclamation_pending
 from .....common.index_traffic import trace_handoff
 from .....common.tensor_transfer import Endpoint
 from .....layers.l0_swa.kernels.orchestration.deploy import validate_stage_placements
@@ -117,7 +118,7 @@ def _compressed_pages(binding, table, offset):
                     binding.device_ids[child],
                 )
                 endpoints[token, half, lane] = endpoint
-                upload(binding.worker, endpoint.address, payload)
+    binding.layers[20].candidate_publication.initialize_pages(table, endpoints, upload)
     binding.initializers.append(
         dict(
             name="compressed_pages",
@@ -185,9 +186,24 @@ def deploy(
     _preflight(worker, tuple(device_ids), ledger)
     binding = Binding(worker, tuple(device_ids), allocation_ledger=ledger)
     with ExitStack() as retained:
-        _launch(
-            binding, retained, values, built, build_dir, global_offset, config, pto_isa_root, placements, stage_offsets
-        )
+        try:
+            _launch(
+                binding,
+                retained,
+                values,
+                built,
+                build_dir,
+                global_offset,
+                config,
+                pto_isa_root,
+                placements,
+                stage_offsets,
+            )
+        except BaseException:
+            if reclamation_pending(worker):
+                # Only the Worker may now retire resources referenced by the unconfirmed Run.
+                retained.pop_all()
+            raise
         binding.layers[25].stages["front"]["cleanup"].callback(retained.pop_all().close)
     return binding
 
@@ -226,6 +242,7 @@ def _launch(
     )
     binding.layers[20] = l20
     _retain(l20, retained)
+    retained.callback(l20.candidate_publication.release, l20)
     incoming = l20_program.resident_outputs(l20)
     binding.gm_ledger.append(
         dict(
@@ -266,6 +283,7 @@ def _launch(
     )
     binding.layers[24] = l24
     _retain(l24, retained)
+    retained.callback(l24.candidate_publication.release, l24)
     selected = l24_program.resident_outputs(l24)
     binding.gm_ledger.append(
         dict(

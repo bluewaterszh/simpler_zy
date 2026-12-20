@@ -92,7 +92,8 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, device_ids
             )
             np.testing.assert_array_equal(observed, readbacks[batch])
         # The same deterministic producer is live; prepare must fence it before control access.
-        sources[-1]["completion"] = hc_program.launch(worker, producer_entry, producer, config)
+        completion = hc_program.launch(worker, producer_entry, producer, config)
+        sources[-1].update(hc_program.resident_norm(producer, completion))
         deployment = program.prepare(
             worker, inputs, build_dir=work / "build-transfer", pto_isa_root=pin, device_ids=device_ids
         )

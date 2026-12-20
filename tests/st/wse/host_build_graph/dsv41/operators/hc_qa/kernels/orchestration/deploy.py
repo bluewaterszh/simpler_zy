@@ -114,11 +114,12 @@ def prepare(batch, inputs, *, device_ids, cores, rms_epsilon, group_id):
             for name, stride, width, pad in (
                 ("cube_a", 128, 64, 0),
                 ("cube_as", 4, 2, 127),
-                ("statistics", 128, 104, 0),
             ):
                 offset = FIELDS[name][0] + token * stride
                 batch.runtime_write(view(offset, width))
                 batch.write(view(offset + width, stride - width), bytes([pad]) * (stride - width))
+            # Only the 24 coefficients and two squared sums take part in the collective.
+            batch.runtime_write(view(FIELDS["statistics"][0] + token * 128, 26 * 4))
     peers = prepare_sram_peers(batch, name="HC", sources=arenas, targets=tables)
     outputs = {
         name: dict(

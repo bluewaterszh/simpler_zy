@@ -5,7 +5,8 @@
 The 80 score Cores each consume Xffn [8,64] and BF16 weights [64,384].
 Four PEs split 384 columns, giving FP32 partial logits [8,384]. After SUM,
 eight query roots select six experts each. Score ownership follows HC
-whenever the requested placement permits it. A missing X shard arrives
+across all 120 physical positions. The requested expert rows map dispatch
+ranks independently of the score ranks. A missing X shard arrives
 via a peer transfer before the score barrier. Host input shards and weights
 are initialized directly in consumer SRAM.
 

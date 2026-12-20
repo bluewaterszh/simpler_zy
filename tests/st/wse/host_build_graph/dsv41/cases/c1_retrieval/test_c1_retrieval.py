@@ -24,6 +24,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
 )
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache, bind_main_cache
 from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import launch
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from . import application
@@ -64,7 +65,7 @@ def _run_whole_operator(
     scenario = capacity if case == "candidate_capacity" else application
     scenario_case = "capacity" if scenario is capacity else case
     program = scenario.build_program(tmp_path / "build", pto_isa_root=None)
-    check_retrieval_registration(program.scan)
+    check_retrieval_registration(program)
     views = {}
     outputs = {}
     checks = []
@@ -113,15 +114,12 @@ def _run_whole_operator(
                 with pytest.raises(ValueError, match="page table"):
                     scenario.deploy(worker, dict(bound_inputs, start=256), device_ids=devices)
             deployment = scenario.deploy(worker, bound_inputs, device_ids=devices, global_offset=global_offset)
+            assert len(deployment.fixed_writes) == 88
             if bound_cache:
                 assert deployment.next_global_offset >= main["pool"]["nbytes"]
-                pool = main["pool"]
-                base = worker.device_memory(worker_id=0).get_base_addr(memory="global")
-                for published in deployment.peer_bindings:
-                    for slots in published.publications:
-                        if slots is not None:
-                            assert slots[0].base >= base.base + pool["nbytes"]
-            handles = program.register(worker, deployment)
+                assert deployment.outputs["compressed_pool"] is main["pool"]
+                assert deployment.outputs["split_k"] is pages["split_k"]
+            handle = worker.register(program)
             previous = {}
             evidence = []
             for generation in range(2):
@@ -129,10 +127,7 @@ def _run_whole_operator(
                 config.enable_chip_swimlane = chip_level
                 config.output_prefix = str(tmp_path / f"run_{generation}")
 
-                def launch(orch, _args, _config):
-                    deployment.launch(orch, handles, config)
-
-                worker.submit(launch).wait(timeout=2400)
+                launch(worker, handle, deployment, config).wait(timeout=2400)
                 evidence.append(verify_full_scan(worker, deployment))
                 for name, endpoints in deployment.output_addresses.items():
                     if not endpoints or (name == "scan_scores" and not inputs.get("observe_scores")):
@@ -158,6 +153,8 @@ def _run_whole_operator(
                 previous = {
                     name: {owner: value.copy() for owner, value in fields.items()} for name, fields in views.items()
                 }
+            worker.unregister(handle)
+            deployment.batch.close()
             (tmp_path / "evidence.json").write_text(
                 json.dumps(dict(case=case, generations=2, evidence=evidence), indent=2) + "\n"
             )

@@ -192,8 +192,11 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
                     device_ids=device_ids,
                     placement=placement(20, 11),
                 )
-            assert sorted(second["projections"]) == list(range(64))
+            assert sorted(r for r in second["projections"] if r is not None) == list(range(64))
             for slot, rank in enumerate(second["projections"]):
+                if rank is None:
+                    assert second["operands"][slot] is None
+                    continue
                 for i, name in enumerate(("codes", "scales")):
                     endpoint = first["outputs"][name][rank]
                     assert native_span(second["operands"][slot][i]) == (endpoint.address.base, endpoint.nbytes)

@@ -12,6 +12,7 @@
 from collections.abc import Mapping, Set
 from contextlib import ExitStack
 
+from . import fixed_global_regions as storage
 from .host_binding import core_words, pack_cores
 from .topology import COLUMNS, CORES, FA_GROUPS, LI_GROUPS, RETICLES, ROWS, coordinate, core_id
 
@@ -170,6 +171,7 @@ def allocate_frames(batch, memories, rows, sizes):
         for count, owners in grouped.items():
             addresses = memory.alloc_local(tuple(owners), shape=(count,), dtype=DataType.UINT8)
             cleanup.callback(memory.free_local, addresses)
+            storage.allocated(batch.worker, addresses)
             by_core.update(zip(owners, addresses, strict=True))
         windows.append(tuple(by_core[core] for core in cores))
     return tuple(windows), cleanup

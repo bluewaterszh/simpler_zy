@@ -15,6 +15,7 @@ from simpler import Worker
 from simpler.task_interface import CallConfig, DataType
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import headers
+from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.index_scan_inputs import SELECTION
 from tests.st.wse.host_build_graph.dsv41.common.sparse_attn.fetch import build_program, fetch_attention
@@ -124,7 +125,8 @@ def test_c2_reuse_fa(request, case, remap, tmp_path, st_platform, st_device_ids,
                 def launch(orch, _args, _config):
                     deployment.launch(orch, handles, config)
 
-                worker.submit(launch).wait(timeout=1800)
+                deployment.validate()
+                storage.submit(worker, launch, readers=(deployment.image,)).wait(timeout=1800)
                 for (token, half, lane), fields in deployment.endpoints.items():
                     endpoint = fields["selection"]
                     owner = owners[FA_GROUPS[2 * token + half][lane]]

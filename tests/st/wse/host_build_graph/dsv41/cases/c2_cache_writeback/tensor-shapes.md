@@ -2,7 +2,7 @@
 
 The Compressor writes four main-cache rows and exposes eight resident
 BF16 K64 shards. Each shard has four valid rows in an eight-row allocation.
-Gather 120 reads 512 bytes per shard and leaves the remaining 124 rows of
+The 120-member gather reads 512 bytes per shard and leaves the remaining 124 rows of
 each K input zero. K 132 uses eight Cores on child 0 and one record owner.
 The default path quantizes BF16 RoPE directly using E2M1 nearest-even.
 
@@ -26,6 +26,7 @@ By default Scan uses owners 0–7 on child 0. The other cases use owners
 
 ## Owner placement
 
+This standalone caller fixes K inputs at Cores 0–7 on child 0 for observation.
 The caller may supply a permutation of all 120 physical owners as
 `scope_owners`. Index replicas and every reader use the Device child
 and Core given by `divmod(scope_owners[block], 30)`. The 15 stripes of
@@ -36,7 +37,7 @@ SUM on child 0. Each source binding retains the actual producer address.
 
 The remapped `single_page` regression swaps owners 114 and 115, 0 and 1,
 and 2 and 34. The latest record lands on child 3, Core 25. Five replicas
-receive K records through shared GM. The test checks each replica, the
+receive K records from another Device through directly visible SRAM. The test checks each replica, the
 K64 gather, the probe's live source ranges and the full reference.
 
 ## Outputs

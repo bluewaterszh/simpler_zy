@@ -19,6 +19,7 @@ from simpler.worker import Worker
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_groups, read
 from tests.st.wse.host_build_graph.dsv41.cases.q import application, golden, qa_norm_input
+from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
 from tests.st.wse.host_build_graph.dsv41.common import tensor_transfer
 from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange
 from tests.st.wse.host_build_graph.dsv41.operators.q import program
@@ -113,7 +114,13 @@ def run_case(
                 ready = producer.launch(orch, producer_handles, config) if producer is not None else ()
                 return binding.launch(orch, handles, gather_handles, config, dependencies=ready)
 
-            worker.submit(launch).wait(timeout=1800)
+            binding.validate()
+            if producer is not None:
+                producer.validate()
+            storage.submit(worker, launch, readers=binding.images).wait(timeout=1800)
+            for handles_for_stage in (producer_handles, gather_handles, handles):
+                for handle in handles_for_stage.values():
+                    worker.unregister(handle)
             for guard in guards:
                 assert np.all(read(worker, guard, "u1", (guard.nbytes,)) == 0xA5)
             evidence.append(
@@ -121,7 +128,7 @@ def run_case(
                     case=case,
                     source_mode=source_mode,
                     owners=cores,
-                    frontend_stages=[1, 2],
+                    frontend_stages=[1, 2] if binding.arguments else [],
                     frontend_kernel_id=inputs.get("kernel_id", 0),
                     gather_kernel_id=inputs.get("gather_kernel_id", 1),
                     publication_kernel_id=120,

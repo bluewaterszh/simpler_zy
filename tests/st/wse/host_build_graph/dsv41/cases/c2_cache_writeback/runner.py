@@ -95,6 +95,23 @@ def _check_placement(bindings, run, blocks, scope, devices):
             child, core = divmod(scope[block], 30)
             assert (record["device"], record["core"]) == (devices[child], core)
             assert record["address"] == binding["addresses"][block].base
+    for row_index, targets in enumerate(key.targets):
+        pos = key.start + row_index
+        slot = int(key.cache["split_table"][pos // 128]) * 128 + pos % 128
+        other = int(key.cache["combined_table"][pos // 128]) * 128 + pos % 128
+        page, lane = divmod(other, 8)
+        intended = []
+        for block in blocks:
+            combined = bindings["combined_k"]["endpoints"][block]
+            intended.extend(
+                (
+                    bindings["split_k"]["endpoints"][block].slice(64 * slot, 64),
+                    bindings["split_s"]["endpoints"][block].slice(4 * slot, 4),
+                    combined.slice(544 * page + 64 * lane, 64),
+                    combined.slice(544 * page + 512 + 4 * lane, 4),
+                )
+            )
+        assert tuple(intended) == targets
     latest = bindings[f"latest_{run['batch']}"]
     (probe,) = latest["endpoints"]
     owner = scope[application.PROBE_BLOCK]
@@ -197,7 +214,10 @@ def run_case(
             if scan is not None:
                 assert scan["delivery_members"] == 120 and scan["query_gathers"] >= 1
                 observations.append(scan)
-            return {name: _read_binding(worker, name, binding) for name, binding in bindings.items()}
+            result = {name: _read_binding(worker, name, binding) for name, binding in bindings.items()}
+            if scan is not None:
+                runs[-1]["scan_batch"].close()
+            return result
 
         application.example(case, run, compare)
         sync = {"status": "not requested"}

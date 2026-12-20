@@ -1,0 +1,304 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Exercise C2 publication and K admission with explicit Worker completion callbacks."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+from simpler.task_interface import TaskArgs
+from simpler.worker import RunHandle, RunReclamationUnconfirmed
+
+from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
+from tests.st.wse.host_build_graph.dsv41.common.peer_binding import Uploads
+from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
+from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program as c2
+from tests.st.wse.host_build_graph.dsv41.operators.k import program as k
+from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration.latent_binding import validate_latent_k64
+
+DEVICES = (3, 1, 0, 2)
+LABELS = (1, 0, 34, 3, 4, 5, 6, 7)
+
+
+class Boundary:
+    def __init__(self):
+        self.submits = 0
+        self.rejection = None
+        self.copy_to = Mock(side_effect=AssertionError("invalid K64 input reached H2D"))
+
+    def submit(self, graph, *, completion_callback):
+        self.submits += 1
+        orch = Mock()
+        orch.submit_next_level_group.side_effect = self.rejection
+        try:
+            graph(orch, None, None)
+        except BaseException as error:
+            completion_callback(error)
+            raise
+        run = Mock(spec=RunHandle)
+        run.finalized = False
+        run.error = None
+        run.interrupted = False
+
+        def wait():
+            if run.interrupted:
+                run.interrupted = False
+                raise TimeoutError("interrupted wait")
+            if not run.finalized:
+                run.finalized = True
+                completion_callback(run.error)
+            if run.error is not None:
+                raise run.error
+
+        run.wait.side_effect = wait
+        return run
+
+
+def _producer(worker):
+    # Eight states lie within eight kg fields. Each latent has a second, unused 512-byte half.
+    fields = {}
+    writes = []
+    for rank in range(8):
+        child = rank % 4
+        for field, at, width in (("latent", 0, 1024), ("state", 2048, 512)):
+            address = SimpleNamespace(base=8192 * (rank + 1) + at, nbytes=width)
+            fields[rank, field] = Endpoint(address, width, child, rank // 4, DEVICES[child])
+        writes.append(storage.region("latent", fields[rank, "latent"].address, 512))
+        writes.append(storage.Region("kg", (fields[rank, "state"].address.base - 512,), 2048))
+    uploads = Uploads(worker, (), DEVICES)
+    uploads.initialize()
+    producer = c2.Deployment(
+        worker=worker,
+        batch=None,
+        device_ids=DEVICES,
+        placement=(),
+        ranks=(),
+        roles=(),
+        frames=(),
+        fields=fields,
+        options=dict(owners=tuple(range(8)), main=False),
+        arguments=(),
+        writer_masks=(),
+        indirect=(),
+        source_bindings=(),
+        cache=None,
+        pool_updates=(),
+        uploads=uploads,
+        writes=tuple(writes),
+        metadata=dict(permit=None, generation=None, revision=0),
+    )
+    producer.original = producer._signature()
+    return producer
+
+
+def _issued(producer):
+    run = producer.launch(object())
+    run.wait()
+    return run, producer.resident_outputs(run)["latent_k64"]
+
+
+def _reject_before_k(worker, source):
+    prior = worker.submits
+    key = k.index_key_arguments(
+        (np.zeros((128, 512), "<f4"), np.ones(128, "<f4"), np.zeros((4, 32, 2), "<f4")),
+        np.zeros((128, 128), "<u2"),
+        rows=4,
+    )
+    with pytest.raises(ValueError, match="generation|publication"):
+        k.prepare(worker, dict(key, latent_k64=source), device_ids=DEVICES)
+    assert worker.submits == prior
+    worker.copy_to.assert_not_called()
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_old_c2_descriptor_cannot_be_reissued_or_bound_to_k(replay):
+    worker = Boundary()
+    first = _producer(worker)
+    run, old = _issued(first)
+    validate_latent_k64(worker, old, 120, DEVICES)
+    second = first if replay else _producer(worker)
+    _, current = _issued(second)
+    assert old["addresses"][0].base == current["addresses"][0].base
+    _reject_before_k(worker, old)
+    with pytest.raises(ValueError, match="generation|completion"):
+        first.resident_outputs(run)
+    validate_latent_k64(worker, current, 120, DEVICES)
+
+
+@pytest.mark.parametrize("rank, offset", [(0, 0), (7, 511)])
+def test_one_byte_replacement_and_legal_replay(rank, offset):
+    worker = Boundary()
+    producer = _producer(worker)
+    run, old = _issued(producer)
+    base = old["addresses"][rank].base
+    storage.begin_writes(worker, [storage.Region("tail", (base + 512,), 1)])
+    validate_latent_k64(worker, old, 120, DEVICES)
+    writes = [storage.Region("changed byte", (base + offset,), 1)]
+    storage.begin_writes(worker, writes)
+    _reject_before_k(worker, old)
+    with pytest.raises(ValueError, match="generation"):
+        producer.resident_outputs(run)
+    with pytest.raises(ValueError, match="generation"):
+        producer.output_bindings()
+    _, current = _issued(producer)
+    validate_latent_k64(worker, current, 120, DEVICES)
+
+
+def test_remap_preserves_each_real_endpoint_and_its_completion():
+    worker = Boundary()
+    producer = _producer(worker)
+    run, original = _issued(producer)
+    source = producer.resident_outputs(run, latent_owners=LABELS)["latent_k64"]
+    validate_latent_k64(worker, source, 120, DEVICES)
+    for i, owner in enumerate(LABELS):
+        assert source["endpoints"][owner] is original["endpoints"][i]
+    _reject_before_k(worker, dict(source, owners=tuple(reversed(LABELS))))
+    _reject_before_k(worker, dict(source, publication=None))
+    _reject_before_k(worker, dict(source, publication=producer.resident_outputs(run)["c2_state"]["publication"]))
+    with pytest.raises(ValueError, match="ordered"):
+        producer.resident_outputs(run, latent_owners=set(LABELS))
+    _reject_before_k(worker, dict(source, completion=Mock(spec=RunHandle, finalized=True)))
+    endpoints = dict(source["endpoints"])
+    endpoints[1], endpoints[0] = endpoints[0], endpoints[1]
+    addresses = {owner: ep.address for owner, ep in endpoints.items()}
+    _reject_before_k(worker, dict(source, endpoints=endpoints, addresses=addresses))
+
+
+def test_no_lazy_publication_after_a_write_before_first_observation():
+    worker = Boundary()
+    producer = _producer(worker)
+    run = producer.launch(object())
+    run.wait()
+    storage.begin_writes(worker, [storage.region("changed state", producer.fields[7, "state"].address, 1)])
+    with pytest.raises(ValueError, match="generation"):
+        producer.resident_outputs(run)
+
+
+def _reader(worker, generation):
+    pending = Uploads(worker, (), DEVICES)
+    pending.protect(generation)
+    pending.initialize()
+    return k.Binding(
+        worker=worker,
+        arguments=TaskArgs(),
+        fields={},
+        frames=(),
+        pipeline=True,
+        members=tuple(range(8)),
+        cores=tuple(range(8)),
+        owner=0,
+        device_ids=DEVICES,
+        next_global_offset=0,
+        delivery=None,
+        writeback=None,
+        input_dependencies=(),
+        deferred_input=False,
+        rows=4,
+        quant_mode=2,
+        observe_input=False,
+        traffic={},
+        uploads=pending,
+        writes=(),
+        cache=None,
+        start=0,
+        targets=(),
+        prefix=(),
+        latent_image=generation,
+    )
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_in_flight_writer_and_consumer_protect_only_live_prefixes(fail):
+    worker = Boundary()
+    producer = _producer(worker)
+    run = producer.launch(object())
+    base = producer.fields[0, "latent"].address.base
+    live = [storage.Region("first", (base,), 1)]
+    with pytest.raises(ValueError, match="in-flight"):
+        storage.preflight(worker, live)
+    run.wait()
+    source = producer.resident_outputs(run)["latent_k64"]
+    generation = validate_latent_k64(worker, source, 120, DEVICES)
+    plan = _reader(worker, generation)
+    consumer = plan.submit(lambda *_: None)
+    assert generation.readers == 1
+    with pytest.raises(ValueError, match="reader"):
+        producer.launch(object())
+    assert worker.submits == 2
+    with pytest.raises(ValueError, match="reader"):
+        storage.begin_writes(worker, live)
+    storage.preflight(worker, [storage.Region("tail", (base + 512,), 1)])
+    if fail:
+        consumer.error = RuntimeError("consumer failure")
+        with pytest.raises(RuntimeError, match="consumer failure"):
+            consumer.wait()
+    else:
+        consumer.wait()
+    assert generation.readers == 0
+    delayed = Uploads(worker, (), DEVICES)
+    delayed.protect(generation)
+    _, current = _issued(producer)
+    with pytest.raises(ValueError, match="generation"):
+        delayed.initialize()
+    validate_latent_k64(worker, current, 120, DEVICES)
+    with pytest.raises(ValueError, match="generation"):
+        plan.submit(lambda *_: pytest.fail("prepared K reached submission"))
+    assert worker.submits == 3
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_failed_production_never_issues_a_result(confirmed):
+    worker = Boundary()
+    producer = _producer(worker)
+    run = producer.launch(object())
+    error = ValueError("injected producer failure")
+    run.error = error if confirmed else RunReclamationUnconfirmed(error)
+    with pytest.raises(type(run.error)) as failure:
+        run.wait()
+    assert failure.value is run.error
+    with pytest.raises(type(run.error)):
+        producer.resident_outputs(run)
+    assert storage.quarantined(worker) is not confirmed
+    if confirmed:
+        storage.preflight(worker, producer.writes)
+
+
+def test_interrupted_producer_wait_preserves_pending_ranges():
+    worker = Boundary()
+    producer = _producer(worker)
+    run = producer.launch(object())
+    run.interrupted = True
+    with pytest.raises(TimeoutError):
+        producer.resident_outputs(run)
+    assert not run.finalized
+    with pytest.raises(ValueError, match="in-flight"):
+        storage.preflight(worker, producer.writes)
+    source = producer.resident_outputs(run)["latent_k64"]
+    validate_latent_k64(worker, source, 120, DEVICES)
+    assert run.finalized and worker.submits == 1
+
+
+def test_confirmed_submission_failure_invalidates_old_run_and_releases_updates():
+    worker = Boundary()
+    producer = _producer(worker)
+    first, old = _issued(producer)
+    worker.rejection = RuntimeError("rejected after write admission")
+    with pytest.raises(RuntimeError) as outcome:
+        producer.launch(object())
+    assert outcome.value is worker.rejection
+    _reject_before_k(worker, old)
+    with pytest.raises(ValueError, match="generation"):
+        producer.resident_outputs(first)
+    storage.preflight(worker, producer.writes)
+    assert not storage.quarantined(worker)
+    worker.rejection = None
+    _, current = _issued(producer)
+    validate_latent_k64(worker, current, 120, DEVICES)

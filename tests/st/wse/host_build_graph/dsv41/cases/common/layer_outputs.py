@@ -14,6 +14,7 @@ application comparison adapter; no device payload is calculated here.
 """
 
 from collections import defaultdict
+from functools import wraps
 from unittest.mock import patch
 
 import numpy as np
@@ -35,13 +36,14 @@ from .native_validation import read
 from .resource_audit import check_lifetimes
 
 
-def deploy_checked(deploy, worker, inputs, **kwargs):
+def deploy_checked(deploy, worker, inputs, *, edge_placement=None, **kwargs):
     """Check the actual grouped front and tail calls after their final reader."""
     submit = Orchestrator.submit_next_level_group
     calls = []
 
+    @wraps(submit)
     def observe(orch, handle, args, config, *, workers, **options):
-        if config.output_prefix.endswith(("-front", "-output_ffn")):
+        if config.output_prefix.endswith(("-front", "-layer", "-output_ffn")):
             assert list(workers) == list(range(4)) and len(args) == 4
             calls.append((config.output_prefix, tuple(args)))
         return submit(orch, handle, args, config, workers=workers, **options)
@@ -49,33 +51,42 @@ def deploy_checked(deploy, worker, inputs, **kwargs):
     with patch.object(Orchestrator, "submit_next_level_group", observe):
         binding = deploy(worker, inputs, **kwargs)
     layers = list(binding.layers.values()) if hasattr(binding, "layers") else [binding]
-    assert len(calls) == 2 * len(layers)
-    for index, layer in enumerate(layers):
-        (first, front), (last, tail) = calls[2 * index : 2 * index + 2]
-        assert first == layer.capture_prefix + "-front"
-        assert last == layer.capture_prefix + "-output_ffn"
-        _audit_layer(layer, front, tail)
+    assert len(calls) == sum(1 if "scan_attention" in layer.stages else 2 for layer in layers)
+    captured = iter(calls)
+    for layer in layers:
+        first, front = next(captured)
+        if "scan_attention" in layer.stages:
+            assert first == layer.capture_prefix + "-layer"
+            _audit_layer(layer, front, front, edge=front, inputs=inputs, edge_placement=edge_placement)
+        else:
+            assert first == layer.capture_prefix + "-front"
+            last, tail = next(captured)
+            assert last == layer.capture_prefix + "-output_ffn"
+            _audit_layer(layer, front, tail, edge=None, inputs=inputs, edge_placement=None)
     return binding
 
 
-def _audit_layer(binding, front_calls, tail_calls):
+def _audit_layer(binding, front_calls, tail_calls, *, edge, inputs, edge_placement):
     stages = binding.stages
     front = stages["front"]
-    mla_audit.audit(front, front_calls)
+    mla_audit.audit(front, front_calls, records=binding.bindings.records.get("front"))
     mla_audit.verify_tables(front)
-    if "attention" in stages:
+    if edge is not None:
+        from .scan_attention import audit  # noqa: PLC0415
+
         attention = stages["attention"]
+        binding.scan_audit = audit(binding, edge, inputs, placement=edge_placement)
     else:
         fetch = next(stages[key] for key in ("reuse", "indexed_attention", "c1_reuse_fa") if key in stages)
         attention = fetch.attention
-    for child, task in enumerate(attention.task_args_by_device):
-        for local in range(20):
-            core = FA_GROUPS[4 * child + local // 5][local % 5] % 30
-            for name in ("query", "window"):
-                source = front.outputs[name][30 * child + core]
-                tensor = task.tensor(local * len(FIELDS) + FIELDS.index(name))
-                assert (source.child, source.core, source.device_id) == (child, core, binding.device_ids[child])
-                assert native_span(tensor) == (source.address.base, source.nbytes)
+        for child, task in enumerate(attention.task_args_by_device):
+            for local in range(20):
+                core = FA_GROUPS[4 * child + local // 5][local % 5] % 30
+                for name in ("query", "window"):
+                    source = front.outputs[name][30 * child + core]
+                    tensor = task.tensor(local * len(FIELDS) + FIELDS.index(name))
+                    assert (source.child, source.core, source.device_id) == (child, core, binding.device_ids[child])
+                    assert native_span(tensor) == (source.address.base, source.nbytes)
     packed = stages["wo_input"]
     for ep, operand in zip(attention.output_endpoints, packed["attention"], strict=True):
         assert native_span(operand.tensor) == (ep.address.base, ep.nbytes)
@@ -207,13 +218,48 @@ def fields(binding, expected):
     return tail_fields(binding, expected)
 
 
-def collect(worker, binding, expected, *, specs=None):
+def checked_fields(worker, binding, expected, specs):
+    """Resolve this entire observation before its first copy_from."""
+    if worker is not binding.worker:
+        raise ValueError("terminal observation requires its producing Worker")
+    edge = getattr(binding, "stages", {}).get("scan_attention")
+    if edge is None:
+        if hasattr(binding, "scan_producer") or ("c2_state" in expected and "selected_positions" in expected):
+            raise ValueError("missing completed L2 producer")
+        return specs
+    terms = edge.terminals
+    if terms is not None and not terms.fields and "engram_y" in binding.outputs:
+        return specs
+    if terms is None or not terms.fields:
+        raise ValueError("missing completed L2 terminal sources")
+    terms.verify_all(binding, edge)
+    if specs.keys() != expected.keys() or expected.keys() != terms.fields.keys():
+        raise ValueError("L2 terminal set differs from the completed layer")
+    result = {}
+    for name, value in expected.items():
+        source = terms.fields[name]
+        spec = specs[name]
+        dtype = "bf16" if name.endswith("_result") else value.dtype.str
+        if (
+            len(value) != len(source.owners)
+            or dtype != spec["storage_dtype"]
+            or dtype == "bf16"
+            and value.dtype.str != "<f4"
+        ):
+            raise ValueError(f"{name}: reference owner axis or storage type changed")
+        source.verify(name, spec["owners"], spec["endpoints"], value.shape[1:], dtype)
+        result[name] = dict(spec, owners=source.owners, endpoints=source.endpoints)
+    return result
+
+
+def collect(worker, binding, expected, *, specs=None, raw_owners=None):
     """Read actual owner payloads; retain exact bytes and original owner order."""
     specs = fields(binding, expected) if specs is None else specs
     if set(specs) != set(expected):
         raise ValueError(
             f"source output mapping differs: missing={set(expected) - set(specs)}, extra={set(specs) - set(expected)}"
         )
+    specs = checked_fields(worker, binding, expected, specs)
     verify_retained(specs)
     actual = {}
     for name, value in expected.items():
@@ -221,9 +267,19 @@ def collect(worker, binding, expected, *, specs=None):
         endpoints = spec["endpoints"]
         if len(endpoints) != len(value) or len(spec["owners"]) != len(endpoints):
             raise ValueError(f"source owner count differs for {name}")
-        actual[name] = np.stack(
-            [read(worker, endpoint, spec["storage_dtype"], value.shape[1:]) for endpoint in endpoints]
-        )
+        observed = []
+        for owner, endpoint in zip(spec["owners"], endpoints, strict=True):
+            dtype = spec["storage_dtype"]
+            if raw_owners is None:
+                observed.append(read(worker, endpoint, dtype, value.shape[1:]))
+            else:
+                captured = []
+                observed.append(read(worker, endpoint, dtype, value.shape[1:], capture=captured))
+                (raw,) = captured
+                if (name, owner) in raw_owners:
+                    raise ValueError(f"{name}[{owner}]: duplicate raw owner")
+                raw_owners[name, owner] = raw
+        actual[name] = np.stack(observed)
     return actual
 
 
@@ -331,8 +387,22 @@ def verify_indexer(binding):
         assert plan.gathers
     scan = binding.stages["scan_inputs"]
     assert scan.members == len(scan.receivers) == 120
-    assert index.weight_binding.transfers.counts
-    described = dict(planned_query_gathers=2, planned_scan_members=scan.members)
+    weights = index.weight_binding
+    assert len(weights.inputs) == len(weights.placement) == len(weights.partials) == 80
+    assert len(weights.reduced) == 8 and len(weights.tables) == 9
+    if weights.transfers is None:
+        assert all(
+            (ep.child, ep.core) == site and ep.nbytes == 1024
+            for ep, site in zip(weights.inputs, weights.placement, strict=True)
+        )
+    else:
+        assert weights.transfers.counts
+    described = dict(
+        planned_query_gathers=2,
+        planned_scan_members=scan.members,
+        weights_delivered=weights.transfers is not None,
+        weight_reductions=len(weights.reduced),
+    )
     key = binding.stages["key"] if "key" in binding.stages else getattr(index, "k_binding", None)
     if key is not None:
         if key.delivery is None or key.writeback is None:

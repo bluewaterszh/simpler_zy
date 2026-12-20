@@ -12,14 +12,17 @@
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
+import pytest
 from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_projection
+from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
 from tests.st.wse.host_build_graph.dsv41.common import indexer_build
 from tests.st.wse.host_build_graph.dsv41.operators.qa_norm import program as qa_norm
 
@@ -85,6 +88,46 @@ def _check_k_layout(binding, k_inputs):
         saw_owner = saw_owner or member == k.owner
         saw_other = saw_other or member != k.owner
     assert saw_owner and saw_other
+
+
+def reject_registration_changes(binding, registration, launch, *, batch=None):
+    owner, method = (storage, "submit") if batch is None else (batch, "launch")
+    key = len(binding.k_binding.members)
+    original = registration.k[key]
+    try:
+        with patch.object(owner, method, side_effect=AssertionError("invalid lease reached submission")) as submit:
+            del registration.k[key]
+            with pytest.raises(ValueError, match="registration k"):
+                binding.submit(registration, launch, batch=batch)
+            registration.k[key] = next(iter(registration.q.values()))
+            with pytest.raises(ValueError, match="registration k"):
+                binding.submit(registration, launch, batch=batch)
+            registration.k[key] = original
+            with (
+                patch.object(registration, "owned", list(reversed(registration.owned))),
+                pytest.raises(ValueError, match="registration ownership"),
+            ):
+                binding.submit(registration, launch, batch=batch)
+            for role in ("k_delivery", "k_writeback"):
+                current = getattr(registration, role)
+                if current:
+                    changed = {**current, max(current): original}
+                    with (
+                        patch.object(registration, role, changed),
+                        pytest.raises(ValueError, match="registration " + role),
+                    ):
+                        binding.submit(registration, launch, batch=batch)
+            projection, post = binding.q_binding.arguments
+            changed = projection, (*post[:-1], projection[-1])
+            with (
+                patch.object(binding.q_binding, "arguments", changed),
+                pytest.raises(ValueError, match="physical arguments"),
+            ):
+                binding.submit(registration, launch, batch=batch)
+            submit.assert_not_called()
+    finally:
+        registration.k[key] = original
+    binding.validate(registration)
 
 
 def run_case(
@@ -182,10 +225,23 @@ def run_case(
                     dependencies = producer.launch(orch, producer_handles, config) if producer else {}
                     return binding.launch_into(orch, registration, config, **dependencies)
 
-                completion = producer.qa["batch"].launch(worker, launch) if producer else worker.submit(launch)
+                if producer:
+                    binding.validate(registration)
+                    if evidence:
+                        reject_registration_changes(binding, registration, launch, batch=producer.qa["batch"])
+                    for image in binding.images:
+                        image.retain(worker, producer.qa["cleanup"])
+                    completion = binding.submit(registration, launch, batch=producer.qa["batch"])
+                else:
+                    completion = binding.submit(registration, launch)
                 completion.wait(timeout=1800)
                 check_projection(
-                    Path(config.output_prefix), device_ids, resident=producer is not None, with_k=True, li=True
+                    Path(config.output_prefix),
+                    device_ids,
+                    resident=producer is not None,
+                    with_k=True,
+                    li=True,
+                    binding=binding,
                 )
                 outputs = _read_outputs(worker, binding, producer)
                 assert len(binding.q_binding.gathers) == 2

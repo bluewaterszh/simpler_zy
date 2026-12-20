@@ -16,6 +16,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from simpler.orchestrator import Orchestrator
+from simpler.task_interface import DataType
 
 from ...operators.hc_qa.kernels.orchestration.layout import FIELDS as HC
 from ...operators.qa_norm.kernels.orchestration.layout import FIELDS as QA
@@ -61,7 +62,8 @@ def _fields(stage, scalars, child):
             yield 52 + i, core, "slots", 32
             yield 72 + i, core, "cache_table", 1280
     else:
-        count, size, table = {"hidden": (10, 2048, 3200), "qr": (16, 10560, 3200), "query": (20, 32768, 2560)}[stage]
+        count, size, table = {"hidden": (10, 2048, 80), "qr": (16, 10560, 3200), "query": (20, 32768, 1280)}[stage]
+        assert len(scalars) == {"hidden": 12, "qr": 18, "query": 6}[stage]
         for i in range(count):
             core = (
                 3 * (i // 2) + i % 2
@@ -156,12 +158,24 @@ def _accesses(worker, ledger, stage, calls, records, devices):
                 if name == "qa" and field == "qr" and not scalars[1]:
                     continue
                 assert 0 <= offset < offset + length <= size
+                if layout is HC and field == "statistics":
+                    assert length == 8 * 128
+                    for token in range(8):
+                        row = replace(
+                            value,
+                            offset=value.offset + offset + token * 128,
+                            nbytes=26 * 4,
+                            dtype=DataType.FLOAT32.value,
+                            shape=(26,),
+                            strides=(1,),
+                        )
+                        yield Access("hc.statistics", slot, owner, row, "TSTORE", "write")
+                    continue
                 part = replace(value, offset=value.offset + offset, nbytes=length)
                 write = field in (
                     "y",
                     "norm",
                     "packed",
-                    "statistics",
                     "q",
                     "qscale",
                     "coefficients",
@@ -210,12 +224,32 @@ def audit_stage(stage, binding, calls, records=None):
 
 def audit(front, arguments, records=None):
     """Resolve nested window slots before applying each inner argument manifest."""
+    nested = front["bindings"]
+    manifests = nested.records
     if records is not None:
+        assert len(records) == len(arguments) == len(nested.windows)
         for child, record in enumerate(records):
-            for slot, field in enumerate(record["tensors"]):
-                assert field["window"] == slot and field["offset"] == 0
-                assert arguments[child].tensor(slot).buffer.identity == front["bindings"].windows[child][slot].identity
-    return {name: audit_stage(name, front, arguments, manifest) for name, manifest in front["bindings"].records.items()}
+            fields = record["tensors"]
+            assert len(fields) == len(nested.windows[child]) == len({f["window"] for f in fields})
+            for slot, field in enumerate(fields):
+                window = nested.windows[child][slot]
+                actual = arguments[child].tensor(field["window"])
+                assert field["carrier"] and field["offset"] == 0
+                assert actual.buffer.identity == window.identity and actual.byte_offset == 0
+                assert actual.shapes == (window.nbytes,) and actual.strides == (1,)
+                assert tuple(field["shapes"]) == actual.shapes and tuple(field["strides"]) == actual.strides
+                assert field["dtype"] == actual.dtype and field["tag"] == arguments[child].tag(field["window"]).value
+        manifests = {
+            name: [
+                dict(
+                    stage,
+                    tensors=[dict(t, window=records[c]["tensors"][t["window"]]["window"]) for t in stage["tensors"]],
+                )
+                for c, stage in enumerate(stages)
+            ]
+            for name, stages in manifests.items()
+        }
+    return {name: audit_stage(name, front, arguments, manifest) for name, manifest in manifests.items()}
 
 
 def verify_tables(front):
@@ -233,11 +267,13 @@ def verify_tables(front):
             data += struct.pack("<QQQIIII", address, 0, width, front["device_ids"][child], core, 1, 0)
         return data
 
-    def verify(tables, payload):
-        host = worker.create_buffer(len(payload))
+    def verify(tables, payload, *, width=None, first=None):
+        size = len(payload) if width is None else width
+        host = worker.create_buffer(size)
         try:
-            for table in tables:
+            for rank, table in enumerate(tables):
                 field = ledger.resolve(table)
+                assert field.nbytes == size
                 device, core = field.owner
                 child = front["device_ids"].index(device)
                 window = worker.device_memory(worker_id=child).get_base_addr(coreid=core)
@@ -247,16 +283,28 @@ def verify_tables(front):
                     if identity == field.allocation
                 )
                 worker.copy_from(host, window + (start + field.offset))
-                assert bytes(host.host_view()) == payload, (device, core)
+                begin = 0 if first is None else first(rank, core)
+                assert bytes(host.host_view()) == payload[begin : begin + size], (device, core)
         finally:
             worker.release_buffer(host)
 
     verify(hc["tables"], expected(hc, hc["cores"], 0, 265536, 80))
     verify(qkv["tables"], expected(qkv, qkv["kv_cores"], QKV["kv_sum"][0], 16384, 40))
     verify(cache["tables"], expected(cache, cache["cores"], 0, 136, 32))
-    verify(front["delivery"]["hidden"][1], expected(hc, hc["cores"], HC["norm"][0], 1024, 80))
+    assert len(front["delivery"]["hidden"][1]) == 40 and len(front["delivery"]["query"][1]) == 80
+    verify(
+        front["delivery"]["hidden"][1],
+        expected(hc, hc["cores"], HC["norm"][0], 1024, 80),
+        width=80,
+        first=lambda rank, core: 80 * rank,
+    )
     verify(front["delivery"]["qr"][1], expected(qa, qa["cores"], QA["qr_codes"][0], 132, 80))
-    verify(front["delivery"]["query"][1], expected(qkv, qkv["query_cores"], QKV["query"][0], 8192, 64))
+    verify(
+        front["delivery"]["query"][1],
+        expected(qkv, qkv["query_cores"], QKV["query"][0], 8192, 64),
+        width=1280,
+        first=lambda rank, core: 1280 * (core % 3),
+    )
 
 
 @contextmanager

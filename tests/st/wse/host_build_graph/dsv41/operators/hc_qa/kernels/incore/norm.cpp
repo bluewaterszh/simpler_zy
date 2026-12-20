@@ -97,7 +97,7 @@ extern "C" void kernel_entry(int64_t *args) {
     }
     operator_linx::invoke(args, [&] {
         prepare_local(local, pe, at<BF>(local, 0), at<float>(local, 4096));
-        reduce<32>(local, pe, layout::STATISTICS, lane);
+        reduce<26, 32>(local, pe, layout::STATISTICS, lane);
         for (unsigned t = 2 * pe; t < 2 * pe + 2; ++t)
             normalize_quantize(local, pe, t, rms_epsilon);
         pipe_sync();

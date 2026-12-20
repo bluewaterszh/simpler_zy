@@ -79,7 +79,7 @@ def check(binding, arguments):
             layout = dict(
                 workspace=(0, sink.offset), sink=(sink.offset, sink.nbytes), slots=(slots.offset, slots.nbytes)
             )
-            required = dict(workspace=328512 if lane else 402240, sink=128, slots=positions.nbytes)
+            required = dict(workspace=328384 if lane else 393920, sink=128, slots=positions.nbytes)
             if w is None or w.core != core:
                 layout["records"] = (pool_offset, records.nbytes)
                 required["records"] = pool.nbytes if w is None else 256 * 544
@@ -95,7 +95,7 @@ def check(binding, arguments):
             )
             if not lane:
                 endpoint = binding.output_endpoints[rank // 5]
-                assert endpoint.address.base == binding["allocations"][child][local].base + 369472
+                assert endpoint.address.base == binding["allocations"][child][local].base + 361152
     for access in accesses:
         check_physical(access)
     return physical_counts(accesses)

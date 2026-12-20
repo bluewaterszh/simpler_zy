@@ -14,6 +14,7 @@ from pathlib import Path
 from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.common import c1_cache, peer_binding, tensor_transfer
+from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
 from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor import program as compressor
 from tests.st.wse.host_build_graph.dsv41.operators.k import program as k
@@ -159,7 +160,8 @@ def deploy_cache_chain(worker, inputs, programs, *, work, pto_isa_root=None, chi
                 orch, k_handles, config, delivery_handles=delivery_handles, writeback_handles=writeback_handles
             )
 
-        worker.submit(launch_k).wait(timeout=600)
+        key.validate()
+        key.submit(launch_k).wait(timeout=600)
         latest, reader = read_latest(
             worker,
             index,
@@ -174,7 +176,10 @@ def deploy_cache_chain(worker, inputs, programs, *, work, pto_isa_root=None, chi
         def launch_reader(orch, _args, _config, reader=reader, reader_handles=reader_handles, config=config):
             return reader.launch(orch, reader_handles, config)
 
-        worker.submit(launch_reader).wait(timeout=600)
+        reader.validate()
+        storage.submit(worker, launch_reader, readers=(*reader.images, c1_cache.index_generation(worker, index))).wait(
+            timeout=600
+        )
         outputs[f"latest_{batch}"] = dict(endpoint=latest, shape=(1, 16, 68))
         outputs[f"normalized_{batch}"] = dict(
             endpoints=[record["endpoint"] for record in resident["k_source"]["row_records"]], shape=(8, 1, 1024)

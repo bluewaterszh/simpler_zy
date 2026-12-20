@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import numpy as np
 from simpler.task_interface import CallConfig, TaskArgs, TensorArgType
 
+from .....common import fixed_global_regions as storage
 from .....common import host_binding
 from .....common.deployment import CORES, pack_core_list, place_blocks, require_die
 from .....common.exchange.native import upload
@@ -153,9 +154,10 @@ class Deployment:
             arguments.append(args)
         return orch.submit_next_level_group(entry, arguments, config, workers=list(range(4)))
 
-    def launch(self, entry, *, config=None):
+    def launch(self, entry, *, config=None, calls=None):
         if self.peers is None:
             return self.upstream
+        storage.begin_writes(self.worker, (storage.region("Engram", e.address, e.nbytes) for e in self.arenas))
         config = config or CallConfig()
 
         def orchestration(orch, _args, _config):
@@ -164,7 +166,7 @@ class Deployment:
             reduced = self._phase(orch, entry, config, 2, (partials,))
             self._phase(orch, entry, config, 3, (reduced,))
 
-        return self.worker.submit(orchestration)
+        return self.worker.submit(orchestration, completion_callback=calls.submitted() if calls is not None else None)
 
     def resident_output(self, completion):
         descriptor = dict(endpoints=self.outputs["y"], completion=completion)
@@ -229,6 +231,7 @@ def deploy(
     for r, endpoint in enumerate(x):
         (writes if initial else sources).append((f"x[{r}]", endpoint))
     host_binding.validate(memories, device_ids, live=sources, writes=writes)
+    storage.preflight(worker, (storage.region(name, e.address, e.nbytes) for name, e in writes))
     if all_masked:
         for r, payload in enumerate(initial):
             upload(worker, x[r].address, payload)

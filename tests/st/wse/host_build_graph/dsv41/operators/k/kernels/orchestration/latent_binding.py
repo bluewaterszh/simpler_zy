@@ -13,6 +13,7 @@ from simpler.task_interface import TaskHandle
 from simpler.worker import RunHandle
 
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
+from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor.kernels.orchestration.deploy import Publication
 
 
 def validate_latent_source(source, rows):
@@ -98,12 +99,20 @@ def validate_latent_k64(worker, source, count, devices):
         raise ValueError("K requires eight distinct resident K64 owners")
     if len(shape) != 2 or shape[1] != 64 or not 1 <= shape[0] <= 8 or source.get("dtype") != "bf16":
         raise ValueError("K64 input must expose BF16 [rows,64] on each shard owner")
-    for owner in owners:
+    publication = source.get("publication")
+    if not isinstance(publication, Publication):
+        raise ValueError("K64 requires its C2 publication")
+    publication.require(worker, "latent", source)
+    for owner, live in zip(owners, publication.generation.regions, strict=True):
         endpoint = source["endpoints"][owner]
         if (
             not isinstance(endpoint, Endpoint)
+            or endpoint.nbytes != source.get("backing_bytes")
+            or endpoint.nbytes != source.get("nbytes")
             or endpoint.nbytes < shape[0] * 128
+            or live.size != shape[0] * 128
             or endpoint.address.base % 2
             or endpoint.address.base != source["addresses"][owner].base
         ):
             raise ValueError("K64 live row range exceeds the resident allocation")
+    return publication.generation

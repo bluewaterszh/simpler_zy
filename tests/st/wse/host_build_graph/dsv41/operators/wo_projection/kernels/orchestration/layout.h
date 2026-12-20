@@ -10,6 +10,7 @@
  */
 #pragma once
 namespace layout {
+constexpr unsigned ACTIVATION = 8 * (4096 + 128);
 constexpr unsigned PARTIAL = 1024;
 constexpr unsigned SCRATCH = PARTIAL + 8 * 5120 * sizeof(float);
 }  // namespace layout

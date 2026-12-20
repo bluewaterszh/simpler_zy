@@ -23,7 +23,7 @@ from tests.st.wse.host_build_graph.dsv41.common.deployment import (
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.common.topology import CORES_PER_DEVICE, FA_GROUPS, scope_placement
 
-from .layout import FIELDS, GATHERED_O, KV_BLOCK, LOCAL_STAT, OUTPUT, QUERY, WORKSPACE_BYTES
+from .layout import ALL_STATS, FIELDS, GATHERED_O, KV_BLOCK, OUTPUT, PAGED_FIELDS, QUERY, WORKSPACE_BYTES
 
 DEVICE_IDS = (0, 1, 2, 3)
 
@@ -46,9 +46,14 @@ class Deployment:
     device_ids: tuple
 
 
-def prepare_bound(  # noqa: PLR0912
-    worker, bindings, *, workspaces, device_ids=DEVICE_IDS, scope_owners=None
-):
+@dataclass(frozen=True)
+class FetchedRows:
+    bindings: dict
+    workspaces: dict
+    scope_owners: tuple
+
+
+def _fetch_inputs(worker, rows, device_ids):  # noqa: PLR0912
     """Bind existing device views; retain workspace ownership through completion.
 
     Keys are (token, half, lane). Values are ordinary Tensor field bindings.
@@ -56,7 +61,7 @@ def prepare_bound(  # noqa: PLR0912
     query_compact=True packs 32 real heads into four groups of eight live and eight padded rows.
     Each workspace is a DeviceAddress of at least WORKSPACE_BYTES on placement().
     """
-    device_ids = tuple(device_ids)
+    bindings, workspaces, scope_owners = rows.bindings, rows.workspaces, rows.scope_owners
     memories = require_die(worker, device_ids)
     live, writes = [], []
     physical = scope_placement(scope_owners)
@@ -70,12 +75,8 @@ def prepare_bound(  # noqa: PLR0912
                 _, core = placement(*key, device_ids, physical)
                 cores[child].append(core)
                 fields = bindings[key]
-                required = {"query", "sink", "window"}
-                if fields.get("has_selection", 1):
-                    required.add("visible")
-                    required.update(("lengths",) if "records" in fields else ("selection", "cache"))
-                else:
-                    required.add("positions")
+                required = {"query", "sink", "window", "visible", "selection", "cache"}
+                required.update(("records", "lengths") if lane else ("unused",))
                 if "unused" in fields and (lane != 0 or "records" in fields or "lengths" in fields):
                     raise ValueError("only the window lane accepts unused record slots")
                 if "records" in fields:
@@ -119,10 +120,19 @@ def prepare_bound(  # noqa: PLR0912
                     if source is not None:
                         live.append((f"{name}{key}", source))
     host_binding.validate(memories, device_ids, live=live, writes=writes)
-    return _package(bindings, workspaces, device_ids, cores, 2)
+    return bindings, workspaces, cores
 
 
-def _package(bindings, workspaces, device_ids, cores, group):
+def _package(bindings, workspaces, device_ids, cores, group, *, paged=None):
+    slots = PAGED_FIELDS if paged is not None else FIELDS
+    unused = {
+        "positions": DataType.INT32,
+        "selection": DataType.INT32,
+        "visible": DataType.INT32,
+        "records": DataType.UINT8,
+        "lengths": DataType.UINT32,
+        "pages": DataType.UINT32,
+    }
     tasks, outputs = [], {}
     endpoints = []
     for child in range(4):
@@ -136,20 +146,23 @@ def _package(bindings, workspaces, device_ids, cores, group):
                     size = fields.get("size", WORKSPACE_BYTES)
                     if workspace.nbytes < size:
                         raise ValueError("sparse-attention workspace exceeds its SRAM window")
-                    dummy = fields["query"]
                     native = dict(fields)
                     # All Blocks in a WSE launch require the same dtype in every Tensor slot.
                     if "unused" in fields:
                         native["records"], native["lengths"] = fields["unused"]
                     native["workspace"] = workspace.tensor(shapes=(size,), dtype=DataType.UINT8)
-                    for name in FIELDS:
+                    for name in slots:
                         direction = TensorArgType.INOUT if name == "workspace" else TensorArgType.INPUT
-                        task.add_tensor(native.get(name, dummy), direction)
-                    if lane == 0:
+                        if name not in native:
+                            native[name] = workspace.tensor((1,), unused[name])
+                        task.add_tensor(native[name], direction)
+                    if lane == fields.get("root", 0):
                         address = workspace + OUTPUT
-                        core = cores[child][(token % 2) * 10 + 5 * half]
+                        core = cores[child][(token % 2) * 10 + 5 * half + lane]
                         endpoints.append(Endpoint(address, 32768, child, core, device_ids[child]))
                         outputs[token, half] = address.tensor(shapes=(32, 512), dtype=DataType.BFLOAT16)
+        if paged is not None:
+            task.add_tensor(paged.pool[child], TensorArgType.INPUT)
         task.add_scalar(child)
         task.add_scalar(group)
         for device in device_ids:
@@ -157,6 +170,8 @@ def _package(bindings, workspaces, device_ids, cores, group):
         for row in cores:
             for word in pack_core_list(row):
                 task.add_scalar(word)
+        if paged is not None:
+            task.add_scalar(paged.roles[child])
         tasks.append(task)
     return Deployment(tasks, outputs, tuple(endpoints), dict(workspaces), device_ids)
 
@@ -179,6 +194,10 @@ def placement_rows(scope_owners=None, placement=None):
 
 
 class Binding(dict):
+    @property
+    def task_args_by_device(self):
+        return self["tasks"]
+
     @property
     def output_endpoints(self):
         return self["outputs"]["attention"]
@@ -255,16 +274,58 @@ def _plan(batch, inputs, device_ids, cores):
     return plans, sizes, query, cache, sink
 
 
-def prepare(batch, inputs, *, device_ids, group_id, placement):
+def _workspace(batch, field, valid, *, compact, root):
+    if compact:
+        for pe in range(4):
+            start = QUERY + pe * 16384
+            batch.runtime_write(field(start, (8192,)))
+            batch.zero(field(start + 8192, (8192,)))
+    batch.runtime_write(field(ALL_STATS, (KV_BLOCK - ALL_STATS,)))
+    # Only decoded rows are overwritten. Static holes stay zero across replays.
+    edges = [0, *(np.flatnonzero(valid[1:] != valid[:-1]) + 1).tolist(), 128]
+    for first, last in zip(edges[:-1], edges[1:], strict=True):
+        segment = field(KV_BLOCK + first * 1024, ((last - first) * 1024,))
+        if valid[first]:
+            batch.runtime_write(segment)
+        else:
+            batch.zero(segment)
+    if root:
+        batch.runtime_write(field(GATHERED_O, (WORKSPACE_BYTES - GATHERED_O,)))
+
+
+def prepare(batch, inputs, *, device_ids, group_id, placement, worker=None):
+    _validate_group(group_id)
+    if isinstance(inputs, FetchedRows):
+        if batch is not None or placement is not None:
+            raise ValueError("Fetch owns its placement and registered workspaces")
+        fields, workspaces, cores = _fetch_inputs(worker, inputs, device_ids)
+        return _package(fields, workspaces, device_ids, cores, group_id)
     cores = placement_rows(inputs.get("scope_owners"), placement)
     memories = require_die(batch.worker, device_ids)
-    _validate_group(group_id)
     for child, memory in enumerate(memories):
         if (
             memory.get_base_addr(coreid=0).identity
             != memory.get_base_addr(coreid=0, deviceid=device_ids[child]).identity
         ):
             raise ValueError("attention Device order differs from Worker")
+    if "scan" in inputs:
+        from . import paged  # noqa: PLC0415
+
+        if group_id != 2:
+            raise ValueError("paged attention requires the complete die Group 2")
+        plan = paged.fields(batch, inputs, device_ids, cores, memories, _workspace)
+        prepared = _package(plan.bindings, plan.workspaces, device_ids, plan.cores, group_id, paged=plan)
+        return Binding(
+            worker=batch.worker,
+            batch=batch,
+            cleanup=plan.cleanup,
+            device_ids=device_ids,
+            cores=plan.cores,
+            allocations=plan.allocations,
+            tasks=prepared.task_args_by_device,
+            outputs={"attention": prepared.output_endpoints},
+            plans=plan,
+        )
     plans, sizes, query, cache, sink = _plan(batch, inputs, device_ids, cores)
     allocations, cleanup = allocate_frames(batch, memories, cores, sizes)
     fields, workspaces = {}, {}
@@ -304,23 +365,9 @@ def prepare(batch, inputs, *, device_ids, group_id, placement):
             q_tensor = static(QUERY, padded.reshape(64, 512), DataType.BFLOAT16)
         else:
             q_tensor = q.tensor
-            for pe in range(4):
-                start = QUERY + pe * 16384
-                batch.runtime_write(field(start, (8192,)))
-                batch.zero(field(start + 8192, (8192,)))
-        batch.runtime_write(field(LOCAL_STAT, (KV_BLOCK - LOCAL_STAT,)))
-        # Only decoded rows are overwritten. Static holes stay zero across replays.
         valid = np.zeros(128, bool)
         valid[: len(positions)] = positions >= 0
-        edges = [0, *(np.flatnonzero(valid[1:] != valid[:-1]) + 1).tolist(), 128]
-        for first, last in zip(edges[:-1], edges[1:], strict=True):
-            segment = field(KV_BLOCK + first * 1024, ((last - first) * 1024,))
-            if valid[first]:
-                batch.runtime_write(segment)
-            else:
-                batch.zero(segment)
-        if not lane:
-            batch.runtime_write(field(GATHERED_O, (end - GATHERED_O,)))
+        _workspace(batch, field, valid, compact=q is not None, root=not lane)
         if w is None:
             pool_tensor = static(pool_offset, pool, DataType.UINT8)
         else:

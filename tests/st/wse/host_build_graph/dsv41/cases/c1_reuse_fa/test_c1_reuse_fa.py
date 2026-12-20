@@ -15,6 +15,7 @@ from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16_bytes
+from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
 from tests.st.wse.host_build_graph.dsv41.common.deployment import FA_GROUPS
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.index_scan_inputs import SELECTION, bind_id_rows
@@ -106,7 +107,8 @@ def test_c1_reuse_fa(request, case, tmp_path, st_platform, st_device_ids, native
                 def launch(orch, _args, _config):
                     deployment.launch(orch, handles, config)
 
-                worker.submit(launch).wait(timeout=1800)
+                deployment.validate()
+                storage.submit(worker, launch, readers=(deployment.image,)).wait(timeout=1800)
                 for (token, _, lane), fields in deployment.endpoints.items():
                     if not lane:
                         assert "records" not in fields and "count" not in fields

@@ -15,6 +15,12 @@ Each of 16 FA group roots delivers [32,512] for one query. 64 head owners perfor
 
 Standalone Host preparation places the eight BF16 rows directly on each head owner. A resident source uses the shared row gather from 16 ordered roots or one complete SRAM tensor. Each Core reuses a local FP32 rotation replica when present. Preparation initializes only missing tables when the Host values are available. For a resident-only table on another Core, four PEs each copy 512 bytes through the shared exchange primitive into the future codes area. A Block barrier precedes rotation, and the packet barrier protects that scratch through its last read.
 
+The packed control at scalar 7 contains a 16-bit rotation transfer mask.
+Bit 16 selects a Device-local packet Group when all sixteen attention
+roots have completed a shared publication barrier and every rotation is
+local. The eight packet sources for each head group belong to its Device.
+Other launches keep their original 64-owner readiness Group.
+
 Each active Core reserves 46,208 bytes for heads, packet, codes and scales, plus 2,048 bytes only for a missing table supplied by the Host. The 14 inactive Cores per Device reserve no WO-input frame.
 
 `fixed_batch` aligns with Recipes BF16 angle inputs. The Host reads D96 cos and inverse-rotation sin, restores sin to the forward coefficient, rounds both to BF16 using round-to-nearest-even, then expands them to FP32 and distributes them interleaved as `[token, pair, (cos, sin)]`. L0, L2, L3, L20, L24 and L25 round forward coefficients to BF16 during Q/KV projection deployment; WO directly reuses this FP32-stored table for inverse rotation. The six layers' CPU Golden also computes Q, KV and WO from the same forward logical inputs.

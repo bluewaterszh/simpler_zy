@@ -11,37 +11,40 @@
 
 import hashlib
 from dataclasses import dataclass, field
+from threading import Lock
+from weakref import WeakSet
 
 import numpy as np
+from simpler.callable_identity import CallableHandle
 from simpler.task_interface import CallConfig, TaskHandle
 from simpler.worker import RunHandle
 
 from tests.st.wse.host_build_graph.dsv41.common import host_binding
 from tests.st.wse.host_build_graph.dsv41.common.deployment import core_lists, require_die
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
-from tests.st.wse.host_build_graph.dsv41.operators.k import program as k_program
+from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration.deploy import (
+    placement_rows as k_placement_rows,
+)
 from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration.latent_binding import validate_latent_source
-from tests.st.wse.host_build_graph.dsv41.operators.q import program as q_program
+from tests.st.wse.host_build_graph.dsv41.operators.k.program import plan as plan_k
 from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.deploy import (
     GUARD,
-    NATIVE_FIELDS,
-    pack_initial_states,
-    placement_of,
 )
 from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration.qa_norm_input import (
     validate_source as validate_qr,
 )
-from tests.st.wse.host_build_graph.dsv41.operators.weights import program as weights_program
-from tests.st.wse.host_build_graph.dsv41.operators.weights.kernels.orchestration import layout as weights_layout
+from tests.st.wse.host_build_graph.dsv41.operators.q.program import plan as plan_q
 from tests.st.wse.host_build_graph.dsv41.operators.weights.kernels.orchestration.deploy import OWNER as WEIGHT_OWNER
 from tests.st.wse.host_build_graph.dsv41.operators.weights.kernels.orchestration.deploy import mapping as weight_mapping
 from tests.st.wse.host_build_graph.dsv41.operators.weights.kernels.orchestration.upstream_input import (
     validate_source as validate_norm,
 )
+from tests.st.wse.host_build_graph.dsv41.operators.weights.program import plan as plan_weights
 
+from . import fixed_global_regions as storage
 from .exchange import native as exchange
 from .frontend_plan import default_plan
-from .peer_binding import Region
+from .peer_binding import Region, initialize_all
 from .topology import CORES, LI_GROUPS
 
 QW_IDS = dict(q=130, weights=131, gather=120)
@@ -94,6 +97,40 @@ def linked_inputs(inputs, front, options):
     return dict(inputs, qr_source=front["qr_source"], weight_source=front["weight_source"], options=options)
 
 
+def projection_fields(inputs):
+    """Encode the immutable Q weights, packed angles and quantization profile."""
+    cos_sin = np.asarray(inputs["cs"], dtype="<f4").reshape(8, 32, 2)
+    sine = np.zeros((64, 64), "<f4")
+    cosine = np.zeros_like(sine)
+    sine[:8] = np.repeat(cos_sin[:, :, 1], 2, axis=1)
+    cosine[:8] = np.repeat(cos_sin[:, :, 0], 2, axis=1)
+    options = inputs.get("options", {})
+    mode = index_quant_mode(options)
+    sine[8, 0] = HADAMARD_SCALE if mode == 0 else 1
+    weights, scales = zip(*inputs["qweights"], strict=True)
+    if len(weights) != 32 or any(
+        np.asarray(v).shape != shape or np.asarray(v).dtype != np.uint8
+        for group, shape in ((weights, (128, 1280)), (scales, (128, 40)))
+        for v in group
+    ):
+        raise ValueError("Indexer Q needs 32 heads of K1280 B-major code and scale panels")
+    return dict(
+        quant_mode=mode,
+        weight_payload=np.concatenate(weights),
+        weight_scales=np.concatenate(scales),
+        sine=sine,
+        cosine=cosine,
+        hadamard_transpose=index_transform_operand(options),
+    )
+
+
+def weight_shards(ww):
+    w = bf16(ww)
+    if w.shape != (32, 5120):
+        raise ValueError("Indexer weights require [32,5120]")
+    return [dict(w=w[:, k : k + 64].T) for k in range(0, 5120, 64)]
+
+
 def make_qw_inputs(inputs, cores):
     """Adapt the eight-token Q/W model operands or the standalone logical fixture."""
     chained = "qr_source" in inputs
@@ -115,32 +152,11 @@ def make_qw_inputs(inputs, cores):
                 source[task.core, start : start + e - b] = qr[r, b:e]
                 start = 64 + 8 * 1280 + r * 40 + b // 32
                 source[task.core, start : start + (e - b) // 32] = scales[r, b // 32 : e // 32]
-    cos_sin = np.asarray(inputs["cs"], dtype="<f4").reshape(8, 32, 2)
-    sine = np.zeros((64, 64), "<f4")
-    cosine = np.zeros_like(sine)
-    sine[:8] = np.repeat(cos_sin[:, :, 1], 2, axis=1)
-    cosine[:8] = np.repeat(cos_sin[:, :, 0], 2, axis=1)
-    options = inputs.get("options", {})
-    mode = index_quant_mode(options)
-    sine[8, 0] = HADAMARD_SCALE if mode == 0 else 1
-    weights, scales = zip(*inputs["qweights"], strict=True)
-    q = dict(
-        plan=plan,
-        mode=1,
-        quant_mode=mode,
-        phase_stride=stride,
-        sources=source,
-        weight_payload=np.concatenate(weights),
-        weight_scales=np.concatenate(scales),
-        sine=sine,
-        cosine=cosine,
-        hadamard_transpose=index_transform_operand(options),
-    )
+    q = dict(plan=plan, mode=1, phase_stride=stride, sources=source, **projection_fields(inputs))
     if chained:
         q["qr_source"] = inputs["qr_source"]
     x = np.zeros((8, 5120), "<u2") if chained else bf16(inputs["x"])
-    w = bf16(inputs["ww"])
-    shards = [dict(x=x[:, k : k + 64], w=w[:, k : k + 64].T) for k in range(0, 5120, 64)]
+    shards = [dict(data, x=x[:, 64 * i : 64 * (i + 1)]) for i, data in enumerate(weight_shards(inputs["ww"]))]
     return dict(q_inputs=q, weight_inputs=shards, weight_source=inputs.get("weight_source"))
 
 
@@ -157,7 +173,7 @@ def weight_arguments(inputs, ids=QW_IDS, *, scope_owners):
     members = tuple(inputs.get("weight_members", scope_owners[:80]))
     if len(members) != 80 or not set(members) <= set(scope_owners):
         raise ValueError("weights require 80 members")
-    return dict(
+    result = dict(
         fixtures=inputs["weight_inputs"],
         mode="projection_pipeline",
         kernel_id=ids["weights"],
@@ -167,6 +183,9 @@ def weight_arguments(inputs, ids=QW_IDS, *, scope_owners):
         input_source=inputs.get("weight_source"),
         gather_kernel_id=ids["gather"],
     )
+    if "weight_members" not in inputs:
+        del result["weight_members"]
+    return result
 
 
 SCAN_RECORD_BYTES = 2176
@@ -201,17 +220,6 @@ def _wait_sources(qr_source, weight_source, k_source):
             raise TypeError("resident LI inputs require a RunHandle, TaskHandle or diagnostic producer stage")
 
 
-def _q_fields(inputs, owners):
-    states = pack_initial_states(inputs, owners)
-    sizes = {name: max(128, *(len(state.get(name, b"")) for state in states)) for name in NATIVE_FIELDS}
-    cursor = 0
-    fields = []
-    for name in NATIVE_FIELDS:
-        fields.append((name, cursor, sizes[name]))
-        cursor += _aligned(sizes[name])
-    return (*fields, ("layout", cursor, 8 * len(NATIVE_FIELDS)))
-
-
 def _k_fields(inputs):
     from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration.deploy import (  # noqa: PLC0415
         pipeline_field_sizes,
@@ -230,60 +238,47 @@ def _k_fields(inputs):
     return result
 
 
-def _preflight(memories, devices, owners, q_inputs, weight_members, k_inputs, offsets, live, q_cores, k_cores):
+def _preflight(memories, devices, q_binding, w_binding, k_inputs, offsets, live, k_cores):
     writes = []
     ledger = []
 
-    def append(stage, owner, child, core, fields):
-        window = memories[child].get_base_addr(coreid=core)
-        for name, relative, size in fields:
-            endpoint = Endpoint(window + offsets[stage] + relative, size, child, core, devices[child])
-            writes.append((f"{stage}.{owner}.{name}", endpoint))
-            ledger.append(
-                dict(
-                    stage=stage,
-                    owner=owner,
-                    field=name,
-                    child=child,
-                    core=core,
-                    device_id=devices[child],
-                    offset=offsets[stage] + relative,
-                    bytes=size,
-                )
+    def record(stage, owner, name, ep, *, write=True):
+        if write:
+            writes.append((f"{stage}.{owner}.{name}", ep))
+        window = memories[ep.child].get_base_addr(coreid=ep.core)
+        ledger.append(
+            dict(
+                stage=stage,
+                owner=owner,
+                field=name,
+                child=ep.child,
+                core=ep.core,
+                device_id=ep.device_id,
+                offset=ep.address.base - window.base,
+                bytes=ep.nbytes,
             )
+        )
 
-    fields = _q_fields(q_inputs, owners)
-    extent = fields[-1][1] + fields[-1][2]
-    for owner, slot in enumerate(q_inputs["scope_owners"]):
-        child, block = placement_of(slot, owners)
-        core = q_cores[child][block]
-        append("q", owner, child, core, (("arena_and_layout", 0, extent),))
-        for name, relative, size in fields:
-            ledger.append(
-                dict(
-                    stage="q",
-                    owner=owner,
-                    field=name,
-                    child=child,
-                    core=core,
-                    device_id=devices[child],
-                    offset=offsets["q"] + relative,
-                    bytes=size,
-                )
-            )
-    for owner in weight_members:
-        append("weights", owner, owner % 4, owner // 4, (("arena", 0, weights_layout.ARENA),))
+    for rank, endpoint in enumerate(q_binding.arenas):
+        record("q", rank, "arena", endpoint)
+    for (rank, name), endpoint in q_binding.fields.items():
+        record("q", rank, name, endpoint, write=False)
+    for rank, endpoint in enumerate(w_binding.allocations):
+        record("weights", rank, "arena", endpoint)
     if k_inputs is not None:
         members = tuple(k_inputs.get("k_members", range(8)))
         for rank, fields in _k_fields(k_inputs).items():
-            append("k", members[rank], 0, k_cores[0][rank], fields)
+            core = k_cores[0][rank]
+            address = memories[0].get_base_addr(coreid=core) + offsets["k"]
+            for name, relative, size in fields:
+                record("k", members[rank], name, Endpoint(address + relative, size, 0, core, devices[0]))
     host_binding.validate(memories, devices, live=live, writes=writes)
-    for left, (left_name, left_endpoint) in enumerate(writes):
-        for right_name, right_endpoint in writes[left + 1 :]:
-            if (left_endpoint.child, left_endpoint.core) != (right_endpoint.child, right_endpoint.core):
+    for i, (left_name, left) in enumerate(writes):
+        for right_name, right in writes[i + 1 :]:
+            if (left.child, left.core) != (right.child, right.core):
                 continue
-            if max(left_endpoint.address.base, right_endpoint.address.base) < min(
-                left_endpoint.address.base + left_endpoint.nbytes, right_endpoint.address.base + right_endpoint.nbytes
+            if max(left.address.base, right.address.base) < min(
+                left.address.base + left.nbytes, right.address.base + right.nbytes
             ):
                 raise ValueError(f"LI writable fields overlap: {left_name} and {right_name}")
     return tuple(ledger)
@@ -296,7 +291,7 @@ def _task_dependencies(values, name):
     return values
 
 
-@dataclass
+@dataclass(eq=False)
 class Registrations:
     worker: object
     q: dict
@@ -306,37 +301,163 @@ class Registrations:
     k: dict
     k_delivery: dict
     k_writeback: dict
+    owner: object = field(repr=False)
     owned: list = field(default_factory=list)
     retired: bool = False
+    scan_delivery: dict = field(default_factory=dict)
+    scan_consumer: object = None
+    delivery_plan: object = None
+    consumer_plan: object = None
+
+    def __post_init__(self):
+        self._holder = self.owner
+        self._worker = self.worker
+        self._lock = Lock()
+        self._busy = False
+        self._attempt = 0
+        self._run = None
+        self._calls = None
+        self._orch = None
+        self._entered = False
+        self._owned = tuple(self.owned)
+        self._extra = (self.delivery_plan, self.consumer_plan)
+        self._issued = self._tokens()
+        if len(self._issued) != len(self._owned) or any(
+            data[0] is not handle for data, handle in zip(self._issued.values(), self._owned, strict=True)
+        ):
+            raise ValueError("Indexer registration does not own the issued tokens in order")
+
+    def _tokens(self):
+        result = {}
+        expected_roles = self._holder.registration_counts()
+        expected_roles.update(
+            scan_delivery=set() if self.delivery_plan is None else self.delivery_plan.counts,
+            scan_consumer=None if self.consumer_plan is None else {None},
+        )
+        for role, expected in expected_roles.items():
+            current = getattr(self, role)
+            if expected is None:
+                if current is not None:
+                    raise ValueError(f"unexpected Indexer registration {role}")
+                continue
+            if role in ("weights", "scan_consumer"):
+                entries = ((None, current),)
+            else:
+                if (
+                    not isinstance(current, dict)
+                    or any(type(k) is not int for k in current)
+                    or set(current) != expected
+                ):
+                    raise ValueError(f"Indexer registration {role} requires counts {sorted(expected)}")
+                entries = sorted(current.items())
+            for count, handle in entries:
+                if not isinstance(handle, CallableHandle) or handle.kind != "CHIP_CALLABLE":
+                    raise ValueError(f"invalid Indexer registration {role}[{count}]")
+                result[role, count] = (handle, handle.digest, handle.hashid, handle.kind, handle.target_namespace)
+        return result
+
+    def check(self, binding):
+        if (
+            self.retired
+            or self not in binding._leases
+            or self.worker is not self._worker
+            or binding.worker is not self.worker
+            or self.owner is not binding
+            or binding is not self._holder
+        ):
+            raise ValueError("LI needs a live registration lease owned by the same Worker")
+        if self.delivery_plan is not self._extra[0] or self.consumer_plan is not self._extra[1]:
+            raise ValueError("Indexer scan registration plan changed")
+        entries = self._tokens()
+        if entries.keys() != self._issued.keys():
+            raise ValueError("Indexer registration roles changed")
+        for (role, count), token in entries.items():
+            original = self._issued[role, count]
+            if token[0] is not original[0] or token[1:] != original[1:]:
+                raise ValueError(f"changed Indexer registration {role}[{count}]")
+        if len(self.owned) != len(self._owned) or any(a is not b for a, b in zip(self.owned, self._owned, strict=True)):
+            raise ValueError("Indexer registration ownership changed")
 
     @property
     def ledger(self):
-        roles = dict(
-            q=self.q,
-            gathers=self.gathers,
-            weights=self.weights,
-            weight_transfers=self.weight_transfers,
-            k=self.k,
-            k_delivery=self.k_delivery,
-            k_writeback=self.k_writeback,
-        )
-        return tuple(
-            dict(role=role, count=count, handle=repr(handle))
-            for role, value in roles.items()
-            if value is not None
-            for count, handle in (value.items() if isinstance(value, dict) else ((None, value),))
-        )
+        return tuple(dict(role=role, count=count, handle=repr(data[0])) for (role, count), data in self._issued.items())
 
-    def retire(self, completion):
-        """Retire this registration lease after its real successful run fence."""
-        if self.retired:
-            raise RuntimeError("LI registration lease is already retired")
-        if not isinstance(completion, RunHandle):
-            raise TypeError("LI retirement requires the real Worker RunHandle")
-        completion.wait()
-        for handle in reversed(self.owned):
-            self.worker.unregister(handle)
-        self.retired = True
+    def _enter(self, orch):
+        with self._lock:
+            if not self._busy or self._orch is not orch or self._entered:
+                raise ValueError("Indexer launch requires its current issuing graph exactly once")
+            self._entered = True
+
+    def _issue(self, submit, graph, calls):
+        # Worker.submit builds the graph synchronously and only then returns this graph's RunHandle.
+        with self._lock:
+            self.check(self._holder)
+            if self._busy or (self._attempt and (self._run is None or not self._run[1].finalized)):
+                raise RuntimeError("previous Indexer invocation has not retired")
+            self._busy = True
+            self._attempt += 1
+            attempt = self._attempt
+            previous = None if self._run is None else self._run[1]
+            self._run = None
+            self._entered = False
+            self._delivered = False
+            self._calls = calls
+
+        def invoke(orch, args, config):
+            self._holder.validate(self)
+            self._orch = orch
+            try:
+                result = graph(orch, args, config)
+                if not self._delivered:
+                    raise ValueError("Indexer graph omitted its issued projection")
+                return result
+            finally:
+                self._orch = None
+
+        try:
+            if previous is not None:
+                previous.wait()
+            run = submit(invoke)
+            if not isinstance(run, RunHandle) or not self._delivered or run is previous:
+                raise ValueError("Indexer submission did not return its actual RunHandle")
+            with self._lock:
+                self._run = (attempt, run)
+            return run
+        finally:
+            with self._lock:
+                self._busy = False
+
+    def retire(self, completion, *, calls=None):
+        """Only the most recent submission of this exact lease can authorize release."""
+        with self._lock:
+            if self.retired:
+                raise RuntimeError("LI registration lease is already retired")
+            self.check(self._holder)
+            if not isinstance(completion, RunHandle):
+                raise TypeError("LI retirement requires the real Worker RunHandle")
+            if (
+                self._busy
+                or self._run is None
+                or self._run[0] != self._attempt
+                or self._run[1] is not completion
+                or self._calls is not calls
+                or (calls is not None and not any(completion is run for run in calls.completed))
+            ):
+                raise ValueError("Indexer retirement requires the latest issued RunHandle")
+            self._busy = True
+        try:
+            completion.wait()
+            with self._lock:
+                self.check(self._holder)
+                self.retired = True
+                self._holder._leases.discard(self)
+            if calls is None:
+                host_binding.retire_registrations(self.worker, reversed(self._owned))
+            else:
+                calls.retire(*reversed(self._owned))
+        finally:
+            with self._lock:
+                self._busy = False
 
 
 @dataclass
@@ -355,6 +476,84 @@ class Binding:
     q_receivers: tuple
     weight: Endpoint
     weight_rank: int
+    built: object = field(repr=False)
+    stages: tuple = field(init=False, repr=False)
+
+    def __post_init__(self):
+        self.stages = self.q_binding, self.weight_binding, self.k_binding
+        self._programs = (self.built, self.built.q, self.built.weights, self.built.k, self.built.exchange)
+        self._leases = WeakSet()
+        self._signature = self._operands()
+
+    def _operands(self):
+        return (
+            self.worker,
+            self.owners,
+            tuple(self.kernel_ids.items()),
+            tuple(self.offsets.items()),
+            self.source_endpoints,
+            tuple(self.q["records"].items()),
+            self.q["queries"],
+            self.q_receivers,
+            self.weight,
+            self.weight_rank,
+            self.next_global_offset,
+        )
+
+    def registration_counts(self):
+        key = self.k_binding
+        transfer = self.weight_binding.transfers
+        return dict(
+            q=set(self.q_binding.counts),
+            gathers=set().union(*(plan.counts for plan in self.q_binding.gathers)),
+            weights={None},
+            weight_transfers=None if transfer is None else transfer.counts,
+            k=set() if key is None else {len(key.members)},
+            k_delivery=set() if key is None or key.delivery is None else key.delivery.counts,
+            k_writeback=set() if key is None or key.writeback is None else key.writeback.counts,
+        )
+
+    @property
+    def images(self):
+        return tuple(image for stage in self.stages if stage is not None for image in stage.images)
+
+    def validate(self, registration):
+        if not isinstance(registration, Registrations) or self._operands() != self._signature:
+            raise ValueError("changed Indexer binding or registration")
+        registration.check(self)
+        for plan in registration._extra:
+            if plan is not None:
+                plan.validate()
+        current = self.q_binding, self.weight_binding, self.k_binding
+        for stage, expected in zip(current, self.stages, strict=True):
+            if stage is not expected:
+                raise ValueError("Indexer changed a prepared stage")
+            if stage is not None:
+                stage.validate()
+
+    def submit(self, registration, graph, *, readers=(), batch=None, calls=None):
+        self.validate(registration)
+        callback = self.k_binding.completed if self.k_binding is not None else None
+        if registration.consumer_plan is not None and batch is not registration.consumer_plan.batch:
+            raise ValueError("Indexer scan requires its own prepared batch")
+        if batch is not None:
+            if batch.worker is not self.worker or calls is not None or callback is not None:
+                raise ValueError("Indexer batch must own this Worker and its sole completion callback")
+
+            def submit(invoke):
+                return batch.launch(self.worker, invoke)
+        elif calls is not None:
+            if calls.worker is not self.worker:
+                raise ValueError("Indexer layer calls belong to another Worker")
+
+            def submit(invoke):
+                return calls.submit(invoke, readers=(*self.images, *readers), callback=callback)
+        else:
+
+            def submit(invoke):
+                return storage.submit(self.worker, invoke, readers=(*self.images, *readers), callback=callback)
+
+        return registration._issue(submit, graph, calls)
 
     @property
     def placement(self):
@@ -364,14 +563,22 @@ class Binding:
             k=self.k_binding.placement if self.k_binding is not None else (),
         )
 
-    def register(self, built, *, build_dir, pto_isa_root=None):
+    def register(
+        self, built, *, build_dir, pto_isa_root=None, delivery_plan=None, consumer_plan=None, consumer_program=None
+    ):
+        programs = (built, built.q, built.weights, built.k, built.exchange)
+        if any(actual is not expected for actual, expected in zip(programs, self._programs, strict=True)):
+            raise ValueError("Indexer registration requires the original build")
+        if (consumer_plan is None) != (consumer_program is None) or (
+            consumer_plan is not None and delivery_plan is None
+        ):
+            raise ValueError("Indexer scan registration requires its complete delivery and consumer")
+        if delivery_plan is not None and delivery_plan.worker is not self.worker:
+            raise ValueError("Indexer delivery belongs to another Worker")
+        if consumer_plan is not None and consumer_plan.batch.worker is not self.worker:
+            raise ValueError("Indexer consumer belongs to another Worker")
         owned = []
-
-        def keep(value):
-            owned.extend(value.values() if isinstance(value, dict) else (value,))
-            return value
-
-        try:
+        with host_binding.registering(self.worker, owned=owned) as keep:
             q_handles = keep(built.q.register(self.worker, self.q_binding.counts, kernel_id=self.kernel_ids["q"]))
             counts = set().union(*(plan.counts for plan in self.q_binding.gathers))
             gathers = keep(built.exchange.register(self.worker, counts, kernel_id=self.kernel_ids["gather"]))
@@ -389,13 +596,30 @@ class Binding:
                 )
                 keep(delivery)
                 keep(writeback)
-        except BaseException:
-            for handle in reversed(owned):
-                self.worker.unregister(handle)
-            raise
-        return Registrations(
-            self.worker, q_handles, gathers, weight_handle, weight_transfers, k_handles, delivery, writeback, owned
-        )
+            extra = {}
+            if delivery_plan is not None:
+                extra["scan_delivery"] = keep(
+                    built.exchange.register(self.worker, delivery_plan.counts, kernel_id=delivery_plan.kernel_id)
+                )
+                if consumer_plan is not None:
+                    extra["scan_consumer"] = keep(self.worker.register(consumer_program))
+            lease = Registrations(
+                self.worker,
+                q_handles,
+                gathers,
+                weight_handle,
+                weight_transfers,
+                k_handles,
+                delivery,
+                writeback,
+                self,
+                owned,
+                delivery_plan=delivery_plan,
+                consumer_plan=consumer_plan,
+                **extra,
+            )
+            self._leases.add(lease)
+            return lease
 
     def launch_into(
         self,
@@ -409,8 +633,7 @@ class Binding:
         k_dependencies=(),
     ):
         """Append Q, Weights and K with their own real producer dependencies."""
-        if registration.worker is not self.worker or registration.retired:
-            raise ValueError("LI needs a live registration lease owned by the same Worker")
+        self.validate(registration)
         config = config or CallConfig()
         dependencies = _task_dependencies(dependencies, "dependencies")
         qr_dependencies = _task_dependencies(qr_dependencies, "qr_dependencies")
@@ -422,6 +645,7 @@ class Binding:
             raise ValueError("diagnostic weights stage requires actual norm producer TaskHandles")
         if self.k_binding is not None and self.k_binding.deferred_input and not k_dependencies:
             raise ValueError("diagnostic K stage requires actual latent producer TaskHandles")
+        registration._enter(orch)
         ready = self.q_binding.launch(
             orch, registration.q, registration.gathers, config, dependencies=(*dependencies, *qr_dependencies)
         )
@@ -433,16 +657,19 @@ class Binding:
             producer_dependencies=weight_dependencies,
             transfer_handles=registration.weight_transfers,
         )
-        if self.k_binding is None:
-            return ready
-        return self.k_binding.launch(
-            orch,
-            registration.k,
-            config,
-            dependencies=(*ready, *k_dependencies),
-            delivery_handles=registration.k_delivery,
-            writeback_handles=registration.k_writeback,
-        )
+        if self.k_binding is not None:
+            ready = self.k_binding.launch(
+                orch,
+                registration.k,
+                config,
+                dependencies=(*ready, *k_dependencies),
+                delivery_handles=registration.k_delivery,
+                writeback_handles=registration.k_writeback,
+            )
+        if registration.delivery_plan is not None:
+            ready = registration.delivery_plan.launch(orch, registration.scan_delivery, config, dependencies=ready)
+        registration._delivered = True
+        return ready
 
 
 def prepare(  # noqa: PLR0912, PLR0913
@@ -534,15 +761,14 @@ def prepare(  # noqa: PLR0912, PLR0913
             or k_inputs.get("k_owner", k_members[0]) not in k_members
         ):
             raise ValueError("K requires eight distinct resident ordered members and its member owner")
-    members, weight_rank = weight_mapping(weight_inputs)
+    members, _ = weight_mapping(weight_inputs)
     if any(owner >= owners for owner in members):
         raise ValueError("weight member outside LI resident scope")
     if any(sum(owner % 4 == child for owner in members) != 20 for child in range(4)):
         raise ValueError("source weights membership requires twenty owners on each Device")
-    q_cores = core_lists(q_placement, owners // 4)
-    k_cores = core_lists(k_placement, (8 if with_k else 0, 0, 0, 0))
-    frames = _preflight(memories, devices, owners, q_inputs, members, k_inputs, offsets, live, q_cores, k_cores)
-    q_binding = q_program.prepare(
+    q_cores = None if q_placement is None else core_lists(q_placement, owners // 4)
+    k_cores = k_placement_rows(k_inputs, placement=k_placement) if with_k else core_lists(k_placement, (0, 0, 0, 0))
+    q_binding = plan_q(
         worker,
         q_inputs,
         placement=q_cores,
@@ -551,25 +777,24 @@ def prepare(  # noqa: PLR0912, PLR0913
         global_offset=global_offset,
         arena_offset=offsets["q"],
     )
-    weight_binding = weights_program.prepare(
+    weight_binding = plan_weights(
         worker,
         weight_inputs,
         device_ids=devices,
         global_offset=q_binding.next_global_offset,
         arena_offset=offsets["weights"],
+        placement=None,
         build_dir=build_dir,
         pto_isa_root=pto_isa_root,
     )
+    frames = _preflight(memories, devices, q_binding, weight_binding, k_inputs, offsets, live, k_cores)
     cursor = weight_binding.next_global_offset
     k_binding = None
     if with_k:
         protected = [endpoint for _name, endpoint in live]
-        protected.extend(q_binding.fields.values())
-        protected.extend(
-            Endpoint(address, weights_layout.ARENA, child, core, devices[child])
-            for address, (child, core) in zip(weight_binding.addresses, weight_binding.placement, strict=True)
-        )
-        k_binding = k_program.prepare(
+        protected.extend(q_binding.arenas)
+        protected.extend(weight_binding.allocations)
+        k_binding = plan_k(
             worker,
             k_inputs,
             memories=memories,
@@ -584,7 +809,7 @@ def prepare(  # noqa: PLR0912, PLR0913
         q_binding.fields[receivers[0], "records"].slice(64 + query * plan.heads * 68, plan.heads * 68)
         for query, receivers in enumerate(plan.li_receivers)
     )
-    return Binding(
+    bound = Binding(
         worker,
         q_binding,
         weight_binding,
@@ -602,8 +827,14 @@ def prepare(  # noqa: PLR0912, PLR0913
         ),
         tuple(plan.li_receivers),
         weight_binding.weight,
-        weight_rank,
+        weight_binding.owner,
+        built,
     )
+    stages = [q_binding.uploads, weight_binding.uploads]
+    if k_binding is not None:
+        stages.append(k_binding.uploads)
+    initialize_all(stages)
+    return bound
 
 
 def _owners(groups):
@@ -620,9 +851,7 @@ def _owners(groups):
 
 def local_scan_q(records, groups=LI_GROUPS):
     """Expose the one live token row on every logical owner without moving payloads."""
-    return tuple(
-        records[token, stripe].slice(token * SCAN_RECORD_BYTES, SCAN_RECORD_BYTES) for token, stripe in _owners(groups)
-    )
+    return tuple(records[key] for key in _owners(groups))
 
 
 def local_scan_weights(weights, groups=LI_GROUPS):
@@ -665,13 +894,19 @@ def prepare_scan(
         record = projection.q["records"][owner]
         if (record.child, record.core, record.device_id) != (child, core, device_ids[child]):
             raise ValueError("scan Q must be local to its placed scan owner")
-        query = record.slice(64, 8 * SCAN_RECORD_BYTES)
+        query = record.slice(64 + token * SCAN_RECORD_BYTES, SCAN_RECORD_BYTES)
         window = memories[child].get_base_addr(coreid=core)
-        weight = Endpoint(window + scan_offset, 64, child, core, device_ids[child])
+        local = (child, core) == (source.child, source.core)
+        weight = (
+            source.slice(token * 64, 64)
+            if local
+            else Endpoint(window + scan_offset, 64, child, core, device_ids[child])
+        )
         queries[token, stripe] = query
         weights[token, stripe] = weight
         live.append((f"query[{owner}]", query))
-        writes.append((f"weight[{owner}]", weight))
+        if not local:
+            writes.append((f"weight[{owner}]", weight))
         destination = weight
         spans = []
         if owner not in q_receivers[token]:
@@ -680,13 +915,14 @@ def prepare_scan(
             if token not in supplied:
                 regions.append(Region(root, offset(row), row))
                 supplied.add(token)
-            target = query.slice(token * SCAN_RECORD_BYTES, SCAN_RECORD_BYTES)
+            target = query
             # One segment list can write two disjoint intervals. The gap has no segment.
-            start = min(offset(target), scan_offset)
-            stop = max(offset(target) + target.nbytes, scan_offset + 64)
+            start = offset(target) if local else min(offset(target), scan_offset)
+            stop = offset(target) + target.nbytes if local else max(offset(target) + target.nbytes, scan_offset + 64)
             destination = Endpoint(window + start, stop - start, child, core, device_ids[child])
             spans.append((root, offset(row), offset(target) - start, SCAN_RECORD_BYTES))
-        spans.append((member, offset(source) + token * 64, scan_offset - offset(destination), 64))
+        if not local:
+            spans.append((member, offset(source) + token * 64, scan_offset - offset(destination), 64))
         receivers.append((owner, record, destination, tuple(spans)))
     host_binding.validate(memories, device_ids, live=live, writes=writes)
     plan = exchange.prepare_regions(
@@ -699,7 +935,7 @@ def prepare_scan(
         global_offset=global_offset,
         kernel_id=projection.kernel_ids["gather"],
     )
-    return dict(scan_q=queries, scan_weights=weights, query_rows=8), plan
+    return dict(scan_q=queries, scan_weights=weights, query_rows=1), plan
 
 
 def scan_inputs(binding, projection, *, built, name="scan_inputs", q_receivers=None):
@@ -717,8 +953,10 @@ def scan_inputs(binding, projection, *, built, name="scan_inputs", q_receivers=N
     )
     handles = built.exchange.register(binding.worker, plan.counts, kernel_id=plan.kernel_id)
     config = binding.config_for(name)
+    binding.calls.keep(*handles.values())
+    plan.validate()
     binding.complete(
-        binding.worker.submit(lambda orch, _args, _config: plan.launch(orch, handles, config)),
+        binding.calls.submit(lambda orch, _args, _config: plan.launch(orch, handles, config), readers=plan.images),
         registrations=tuple(handles.values()),
     )
     binding.stages[name] = plan

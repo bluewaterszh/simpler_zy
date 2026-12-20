@@ -11,6 +11,8 @@
 
 import json
 import os
+import struct
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -18,9 +20,10 @@ from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_arenas, check_endpoint, check_launches
+from simpler_setup.tools.wse.barrier_records import associate, read_records
+from simpler_setup.tools.wse.memory_capture import dispatch_files
+from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint
 from tests.st.wse.host_build_graph.dsv41.operators.weights import program
-from tests.st.wse.host_build_graph.dsv41.operators.weights.kernels.orchestration import layout as L
 
 from . import application
 
@@ -70,12 +73,103 @@ def _outputs(deployment):
     return result
 
 
+def _check_arenas(deployment, rows, members, *, offset=16 * 1024 * 1024):
+    slots = [0] * 4
+    for rank, member in enumerate(members):
+        child = member % 4
+        block = slots[child]
+        slots[child] += 1
+        core = rows[child][block]
+        assert deployment.ranks[child][block] == rank and deployment.placement[rank] == (child, core)
+        window = deployment.worker.device_memory(worker_id=child).get_base_addr(coreid=core)
+        assert deployment.addresses[rank] == window + offset
+        check_endpoint(deployment.worker, deployment.allocations[rank], deployment.device_ids, child, core)
+    assert slots == [20] * 4
+
+
+def _check_launches(config, entry, rows, devices):
+    sync = os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1"
+    if not sync and config.enable_chip_swimlane != 2:
+        return
+    path = Path(config.output_prefix)
+    folders = {}
+    for file in dispatch_files(path, "dispatch_identity.json"):
+        identity = json.loads(file.read_bytes())
+        if identity["callable_digest"] == entry.digest.hex():
+            folders[file.parent] = identity["chip_rank"]
+    assert len(folders) == 4 and set(folders.values()) == set(range(4))
+    if sync:
+        events, _, issues = read_records(
+            path, folders=list(folders), capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID")
+        )
+        _, groups = associate(events, issues)
+        assert not issues
+        expected = sorted(
+            (devices[c], core, pe, b) for c, row in enumerate(rows) for b, core in enumerate(row) for pe in range(4)
+        )
+        barriers = [g for g in groups if g["arrivals"][0]["kind"] == "group"]
+        assert len(barriers) == 3
+        for barrier in barriers:
+            assert barrier["complete"] and len(barrier["arrivals"]) == len(expected)
+            for rank, wanted in enumerate(expected):
+                r = barrier["arrivals"][rank]
+                assert r["group_id"] == 3
+                assert (r["device_id"], r["core_id"], r["pe_id"], r["block_idx"]) == wanted
+    if config.enable_chip_swimlane == 2:
+        seen = Counter()
+        for folder, child in folders.items():
+            observed = json.loads((folder / "chip_swimlane_records.json").read_bytes())
+            for task in observed["tasks"]:
+                assert task["block_num"] == 20 and task["sync_start"]
+                actual = sorted(
+                    (r["block_idx"], r["core_id"], r["pe_id"])
+                    for r in observed["pe_records"]
+                    if r["task_id"] == task["task_id"] and r["kind"] == "KERNEL_BEGIN"
+                )
+                assert actual == [(i, core, pe) for i, core in enumerate(rows[child]) for pe in range(4)]
+                seen[child] += 1
+        assert seen == Counter(range(4))
+
+
 def _check_reduction(worker, deployment):
-    owner = deployment.options["owner"]
-    result = _read(worker, deployment.addresses[owner] + L.PARTIAL, 1024)
+    owner = deployment.owner
+    assert owner == 37
+    result = _read(worker, deployment.reduced[0].address, 1024)
     for row in range(8):
-        source = deployment.addresses[row] + L.PARTIAL + 128 * row
-        assert _read(worker, source, 128) == result[128 * row : 128 * (row + 1)]
+        rank = (owner + row) % 80
+        source = deployment.reduced[row]
+        assert _read(worker, source.address, 128) == result[128 * row : 128 * (row + 1)]
+        assert (source.child, source.core) == deployment.placement[rank]
+
+    def table(base, entries):
+        data = _read(worker, base, 40 * len(entries))
+        for i, e in enumerate(entries):
+            assert struct.unpack_from("<QQQIIII", data, i * 40) == (
+                e.address.base,
+                0,
+                e.nbytes,
+                e.device_id,
+                e.core,
+                1,
+                0,
+            )
+
+    for rank, address in enumerate(deployment.addresses):
+        child, core = deployment.placement[rank]
+        header = struct.unpack("<11I20x", _read(worker, address, 64))
+        assert header[:3] == (rank, owner, deployment.device_ids[child])
+        assert header[7] == (rank - owner) % 80 and header[10] == deployment.arenas[rank].nbytes
+        if header[7] < 8:
+            assert header[8] > 0
+            table(address + header[8], [e.slice(header[7] * 128, 128) for e in deployment.partials])
+        else:
+            assert header[8] == 0
+        if rank == owner:
+            assert address + header[6] == deployment.weight.address
+            table(address + header[9], deployment.reduced[1:])
+        else:
+            assert header[6] == header[9] == 0
+        assert (deployment.inputs[rank].child, deployment.inputs[rank].core) == (child, core)
 
 
 def run_case(case, work, *, platform="wsesim", chip_level=0, placement=None, device_ids=(0, 1, 2, 3)):
@@ -112,10 +206,13 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, placement=None, dev
             completion = deployment.launch(entry, config=config)
             completion.wait(timeout=600)
             if placement is not None:
-                check_arenas(deployment, placement, range(80))
+                _check_arenas(deployment, placement, range(80))
                 check_endpoint(worker, deployment.weight, device_ids, 1, placement[1][9])
-                check_launches(config, entry, placement, [20] * 3, group_devices=device_ids)
+                _check_launches(config, entry, placement, device_ids)
             _check_reduction(worker, deployment)
+            if case == "sum_fixture":
+                for ep, source in zip(deployment.inputs, inputs["fixtures"], strict=True):
+                    assert _read(worker, ep.address, ep.nbytes) == source.tobytes()
             return _outputs(deployment)
 
         application.example(case, run, compare)

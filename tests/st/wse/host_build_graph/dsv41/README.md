@@ -69,11 +69,59 @@ placement, graph and resource checks for this application.
 
 Prepare a standalone call in one `SramBinding`. For a composed call, give all
 children the same batch. Keep it alive through completion and output use.
-The native root exposes physical SRAM windows and explicit control operands.
+The L2 root passes the 30 local and 90 peer SRAM windows and one physical
+home view of the shared GM pool per child. Only child zero has a pool
+writer. Generated native descriptors resolve the exact fields, extents and
+directions of each stage against these windows.
 Validate operands at their actual offsets and preserve active allocations
 across replays. Rebind changed inputs only after the prior run has retired.
-The switched-input test retains the previous binding during replacement.
+A completed unborrowed binding retires on the next successful acquisition.
+Transferred outputs remain protected through their last reader.
 
+All application writers share the [fixed-range checks](common/fixed_global_regions.py).
+An active pool claims all four home aliases. The same checks cover the
+root-window aliases of retained SRAM allocations. Plan the complete target
+set before uploading and recheck it before a delayed write or submission.
+Q, Weights, K, Compressor and Fetch plan their actual SRAM copies, peer
+tables, transport and device outputs before the first upload. When composed,
+they validate the combined layout before copying in the original order.
+Each plan holds the bytes it will read, including input padding and indirect
+tables. A later legal write to any byte of an idle image invalidates the
+old plan, even for identical data. Fetch verifies the original pool generation
+during planning and submission. Its reader covers every home through FA. Prepare it again against current inputs.
+The original update stays visible at every home until its completion
+callback. Active readers and pending updates exclude overlapping writers.
+Only confirmed completion of the ordered writes advances a cache revision.
+Failed or incomplete publications cannot supply a later reader.
+
+Host Scan prepares its SRAM replicas once. For a full scan it reserves the
+shared pool during planning, uploads it once after SRAM initialization and
+keeps the pages and all pool aliases together until the batch retires.
+A Host rescan holds the sixteen split K and scale inputs for the same
+lifetime. Launch checks the actual device outputs on each invocation.
+C1 writes its local selection headers and, when requested, candidate roots.
+Standalone C2 writes its results in the allocated Scan frames.
+The application assumes exclusive use of the Worker. Uncoordinated writes
+through raw Worker APIs or foreign pointers are outside this guarantee.
+
+Use the existing [C1 publication](common/candidate_pool.py) when passing
+resident L20 outputs through L24 to L25. It owns the 120 candidate copies,
+the shared cache, the optional 80 external page tables and L24's 80 selection
+headers. The last consumer inherits cleanup on success. A caller retaining
+a producer for retry registers
+`stack.callback(producer.candidate_publication.release, producer)` on its
+outer `ExitStack` before handing off. A confirmed failure leaves that
+caller able to retry or abandon the handoff by closing the stack. The
+[multilayer deployment](multilayers/l20_l24_l25/kernels/orchestration/deploy.py)
+does this for each handoff. Unconfirmed reclamation requires closing the Worker.
+
+- In [L2 C2 Full](cases/layers/l2_c2_full/tensor-shapes.md), a single
+  grouped invocation covers the MLA inputs through the FFN outputs,
+  including the K138 to K134 dependency on each Device. The Scan and
+  attention deployment functions also serve standalone callers. External
+  Engram and Combine calls retain their own lifetimes. Use ordered Core
+  rows for explicit Q, Scan, attention and output placements. Q and Scan
+  must select the same physical site for each required record.
 - MLA writes Query and Window at the attention receivers. The attention
   kernel consumes them with the original valid rows and reduction order.
   WO Input verifies the producer's immutable rotation bytes before selecting
@@ -118,7 +166,9 @@ logical. Allocate each local buffer on the mapped Core and pass the resulting
 Endpoint to downstream consumers. For resident inputs that must be local,
 select a compatible producer layout or explicitly transfer the data before
 binding. A placement alone performs no migration. Attention publishes its
-sixteen lane-zero results in token/half order through `output_endpoints`.
+sixteen results in token/half order through `output_endpoints`. Paged L2
+can assign a cache lane to the physical output owner. Other modes publish
+from logical lane zero.
 
 See the [WSE test configuration](../../configs/README.md) for the simulator
 profile. Run the remapped native cases from the

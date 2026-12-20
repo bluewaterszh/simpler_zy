@@ -18,7 +18,14 @@
 namespace dsv41::mla_prolog {
 inline void delivery(const ChipTaskArgs &args, unsigned kernel) {
     const bool qr = kernel == 226;
+    const unsigned receivers = qr ? 16 : kernel == 229 ? 10 : 20;
+    const unsigned rows = qr ? 4 : kernel == 229 ? 2 : 0;
+    if (args.tensor_count() != static_cast<int>(2 * receivers) ||
+        args.scalar_count() != static_cast<int>(6 + CoreListWords * rows))
+        throw std::invalid_argument("invalid MLA delivery arguments");
     const unsigned child = args.scalar<unsigned>(0), group = args.scalar<unsigned>(1), count = qr ? 20 : 30;
+    if (child >= 4 || group >= 8 || args.scalar<unsigned>(2 + child) != rt_wse_device_id())
+        throw std::invalid_argument("invalid MLA delivery Device or Group");
     std::vector<wse::GroupMember> members;
     for (unsigned owner = 0; owner < (qr ? 80u : 120u); ++owner) {
         const unsigned device = owner % 4;
@@ -32,7 +39,6 @@ inline void delivery(const ChipTaskArgs &args, unsigned kernel) {
     launch.thread_num = 4;
     launch.group_ids = {group};
     std::array<std::array<Tensor, 2>, 30> views;
-    const unsigned receivers = qr ? 16 : kernel == 229 ? 10 : 20;
     for (unsigned core = 0; core < count; ++core) {
         const unsigned owner = kernel == 216 ? 30 * child + core : 4 * core + child;
         const unsigned physical = kernel == 216 ? core :

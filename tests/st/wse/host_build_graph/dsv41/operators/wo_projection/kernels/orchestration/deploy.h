@@ -17,6 +17,7 @@
 #include <array>
 
 namespace dsv41::wo_projection {
+#include "layout.h"
 inline constexpr unsigned Tensors = 40 + 16 * 6;
 inline constexpr unsigned Scalars = 9 + 4 * CoreListWords;
 inline void deploy(const ChipTaskArgs &args) {
@@ -25,6 +26,11 @@ inline void deploy(const ChipTaskArgs &args) {
     unsigned devices[4];
     for (unsigned i = 0; i < 4; ++i)
         devices[i] = args.scalar<unsigned>(1 + i);
+    const auto roles = args.scalar<uint64_t>(8);
+    const unsigned mask = roles >> 1;
+    if (child >= 4 || devices[child] != rt_wse_device_id() || id >= 8 || roles >> 21 ||
+        __builtin_popcount(mask) != 16 || args.scalar<uint64_t>(6) >> 48 || args.scalar<uint64_t>(7) >> 48)
+        throw std::invalid_argument("invalid WO projection roles or Device");
     const auto physical = [&](unsigned device, unsigned block) {
         return core_at(args, 9 + device * CoreListWords, block);
     };
@@ -39,6 +45,8 @@ inline void deploy(const ChipTaskArgs &args) {
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {id};
+    unsigned selected = 0;
+    uint64_t shards = 0;
     for (unsigned block = 0; block < 20; ++block) {
         arenas[block] = args.tensor(block).ref();
         arenas[block].manual_dep = true;
@@ -46,18 +54,26 @@ inline void deploy(const ChipTaskArgs &args) {
         auto &view = inputs[block];
         view[0] = args.tensor(20 + block).ref();
         unsigned projection = 64;
-        if (block < 16) {
-            projection = (args.scalar<uint64_t>(6 + block / 8) >> (6 * (block % 8))) & 63;
+        if (mask & (1u << block)) {
+            projection = (args.scalar<uint64_t>(6 + selected / 8) >> (6 * (selected % 8))) & 63;
+            if (shards & (1ull << projection)) throw std::invalid_argument("duplicate WO projection shard");
+            shards |= 1ull << projection;
             for (unsigned field = 0; field < 6; ++field)
-                view[field + 1] = args.tensor(40 + block * 6 + field).ref();
+                view[field + 1] = args.tensor(40 + selected * 6 + field).ref();
+            ++selected;
         }
+        const auto size = arenas[block].nbytes();
+        if (projection == 64 ?
+                size != layout::PARTIAL :
+                size != layout::SCRATCH && (!(roles & 1) || size != layout::SCRATCH + layout::ACTIVATION))
+            throw std::invalid_argument("WO frame differs from projection role");
         blocks[block].add_inout(arenas[block]);
         for (unsigned field = 0; field < view.size(); ++field) {
-            auto &source = view[block < 16 ? field : 0];
+            auto &source = view[projection < 64 ? field : 0];
             source.manual_dep = true;
             blocks[block].add_input(source);
         }
-        blocks[block].add_scalar(rank, projection, id, args.scalar<unsigned>(8));
+        blocks[block].add_scalar(rank, projection, id, static_cast<unsigned>(roles & 1));
         launch.placement.emplace_back(physical(child, block));
         launch.block_args.push_back(&blocks[block]);
     }

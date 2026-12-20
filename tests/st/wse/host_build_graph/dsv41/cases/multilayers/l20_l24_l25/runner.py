@@ -34,7 +34,7 @@ from ...common.layer_outputs import (
     verify_candidate_pool,
     verify_indexer,
 )
-from ...common.native_validation import read, verify_full_scan
+from ...common.native_validation import read, scan_roles, verify_full_scan, verify_scan_sources
 from ...common.task_barrier import check_layer
 from ...layers.l20_c1_full.application import candidate_pool
 from ...layers.l20_c1_full.runner import fields as l20_fields
@@ -140,17 +140,11 @@ def verify_resident(binding, inputs):
                 assert native_span(tensor) == (endpoint.address.base, endpoint.nbytes)
     scan = l24.stages["reindex"]
     assert not scan.output_addresses["candidate_blocks"]
+    assert verify_scan_sources(binding.worker, scan, l20.outputs["index_cache"]) > 0
     pages = inputs[20].index["history"][0]
     for token, group in enumerate(LI_GROUPS):
         child = token // 2
         memory = binding.worker.device_memory(worker_id=child)
-        for name, peer in zip(("split_k", "split_s"), scan.peer_bindings, strict=True):
-            source = l20.outputs["index_cache"][name]["endpoints"][token]
-            sram, published, size, device, core, direct, _reserved = struct.unpack_from(
-                "<QQQIIII", peer.payloads[child], ENDPOINT_BYTES * token
-            )
-            assert (sram, size, device, core) == (source.address.base, source.nbytes, source.device_id, source.core)
-            assert direct and not published
         for stripe, owner in enumerate(group):
             args = scan.task_args[child]
             first = 5 * (15 * (token % 2) + stripe)
@@ -225,6 +219,8 @@ def run_with_worker(
         if layer == 20:
             stage["gen_cand_pool"] = verify_candidate_pool(child)
             stage["retrieve"] = verify_full_scan(worker, child.stages["retrieve"])
+        if layer == 24:
+            stage["rescan_roles"] = scan_roles(worker, child.stages["reindex"])
         if stage:
             functional[str(layer)] = stage
         verify_c1_fetch(

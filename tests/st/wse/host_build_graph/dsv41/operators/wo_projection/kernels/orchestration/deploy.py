@@ -32,7 +32,8 @@ def _resident(batch, sources, devices):
             else:
                 view = pending[len(views)]
                 if (
-                    view.base != endpoint.address.base
+                    view.tensor.buffer.identity != endpoint.address.identity
+                    or view.base != endpoint.address.base
                     or view.nbytes != endpoint.nbytes
                     or (view.child, view.core) != (endpoint.child, endpoint.core)
                     or not view.contiguous
@@ -52,13 +53,24 @@ def _resident(batch, sources, devices):
 def _assign(slots, pairs):
     """Permute projections to match producer owners while keeping the reduction slots fixed."""
     if not pairs:
-        return tuple(range(64))
+        return (*range(64), *([None] * 16))
     owners = {(a.child, a.core): r for r, (a, _) in enumerate(pairs)}
     if len(owners) != 64:
         raise ValueError("WO requires distinct producer owners")
-    assigned = [owners.get(slot) for slot in slots[:64]]
-    missing = iter(sorted(set(range(64)) - set(assigned)))
-    return tuple(next(missing) if r is None else r for r in assigned)
+    assigned = [None] * len(slots)
+    vacant = []
+    for child in range(4):
+        # Every local pair saves the same 33,792 bytes. All 20 reduction owners are eligible.
+        local = range(child, len(slots), 4)
+        selected = sorted(local, key=lambda i: slots[i] not in owners)[:16]
+        for slot in selected:
+            if slots[slot] in owners:
+                assigned[slot] = owners[slots[slot]]
+            else:
+                vacant.append(slot)
+    for slot, rank in zip(vacant, sorted(set(range(64)) - set(assigned)), strict=True):
+        assigned[slot] = rank
+    return tuple(assigned)
 
 
 def prepare(batch, weights, activations, *, device_ids, placement=None, sources=None):
@@ -71,11 +83,18 @@ def prepare(batch, weights, activations, *, device_ids, placement=None, sources=
             raise ValueError("WO deployment requires Worker Device order")
     pairs = _resident(batch, sources, device_ids) if sources is not None else ()
     projections = _assign(slots, pairs)
-    remote = {i for i, r in enumerate(projections) if pairs and (pairs[r][0].child, pairs[r][0].core) != slots[i]}
-    writable = [L.SCRATCH + (L.ACTIVATION if r in remote else 0) for r in range(64)] + [L.PARTIAL] * 16
+    remote = {
+        i
+        for i, r in enumerate(projections)
+        if pairs and r is not None and (pairs[r][0].child, pairs[r][0].core) != slots[i]
+    }
+    writable = [
+        L.PARTIAL if r is None else L.SCRATCH + (L.ACTIVATION if i in remote else 0) for i, r in enumerate(projections)
+    ]
+    payload = L.WEIGHT_BYTES + (0 if pairs else L.ACTIVATION)
     sizes = [
-        length + L.TABLE_BYTES + (L.WEIGHT_BYTES if r < 64 else 0) + (L.ACTIVATION if not pairs and r < 64 else 0)
-        for r, length in enumerate(writable)
+        length + L.TABLE_BYTES + (payload if projection is not None else 0)
+        for projection, length in zip(projections, writable, strict=True)
     ]
     windows, cleanup = allocate_frames(batch, memories, rows, tuple(tuple(sizes[c::4]) for c in range(4)))
     partials, tables, operands, arenas, outputs = [None] * 64, [], [], [], []
@@ -91,11 +110,12 @@ def prepare(batch, weights, activations, *, device_ids, placement=None, sources=
         outputs.append(field(L.OUT, (8, 64), DataType.BFLOAT16))
         batch.runtime_write(outputs[-1])
         tables.append(field(length, (L.TABLE_BYTES,)))
-        if rank >= 64:
+        projection = projections[rank]
+        if projection is None:
+            operands.append(None)
             continue
         partial = field(L.PARTIAL, (8, 5120), DataType.FLOAT32)
         batch.runtime_write(partial)
-        projection = projections[rank]
         partials[projection] = partial
         cursor = length + L.TABLE_BYTES
         values = []

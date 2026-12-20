@@ -9,7 +9,7 @@ The L25 fixture runs the full native predecessor and its original golden checks.
 
 L20 produces the main KV, split and combined index K, per-query candidate blocks, valid counts, and this layer's TopID. Outputs are collected separately in four routed/shared slots; the four roots are 0, 30, 60, 90.
 
-Compressor Task 81 passes the full normalized row to K and writes shared home GM according to the main KV page table. K pipeline Task 132 preserves the 68 B record and writes index replicas through a dependent native transfer to all eight owners. Each Q head consists of a 64 B codeword and a 4 B scale; each query has 32 scaled BF16 weights (64 B in total). The retrieval scan writes both root-core headers and delivers ten local selection copies per query.
+Compressor Task 81 passes the full normalized row to K and writes shared home GM according to the main KV page table. K pipeline Task 132 preserves the 68 B record and writes index replicas through a dependent native transfer to all eight owners. Each Q head consists of a 64 B codeword and a 4 B scale; each query has 32 scaled BF16 weights (64 B in total). The retrieval scan writes both root-core headers and exposes ten local selection headers per query, including the root.
 
 Both Q and K use adjacent RoPE followed by direct MXFP4 RNE by default.
 Nonempty K history must carry the exact `index_cache_basis`. L24 checks
@@ -96,3 +96,11 @@ allocations. An explicit offset does not lower the next free GM address.
 The explicit placement test uses 16 MiB and the four-PE K postprocess build.
 It checks the original layer outputs and the pool tensor bound to every
 Fetch participant on all four Devices.
+
+Resident handoff uses the completed `gen_cand_pool` transfer from the
+eight original roots. Each of the 120 destination Cores receives exactly
+one full 8,196-byte header from its token's root. The layer checks
+the ordered source and destination intervals before launch and publishes
+them after the actual transfer and final layer waits. Its cleanup stack
+retains the original roots through the terminal checks. The next reader
+borrows the fixed copies and the associated cache together.

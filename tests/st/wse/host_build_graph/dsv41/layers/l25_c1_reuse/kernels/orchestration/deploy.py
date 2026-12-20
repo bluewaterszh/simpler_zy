@@ -11,10 +11,12 @@
 
 from simpler.worker import RunHandle
 
+from .....common.candidate_pool import borrow_selection
 from .....common.deployment import require_die as require_native_die
 from .....common.sparse_attn.fetch import fetch_attention
 from ....fixed_frames import reserve_c1
 from ....l0_swa.program import create_binding, input_window, output_ffn
+from ....retirement import deployment
 
 CORES = 120
 MIB = 1024 * 1024
@@ -81,56 +83,67 @@ def deploy(  # noqa: PLR0912, PLR0913
         task_traffic_peer_bytes=True,
         max_steps=inputs["options"].get("step_budget", 2_000_000_000),
     )
-    reserve_c1(binding, inputs, 25)
-    cache = input_window(binding, dict(inputs, compensated_wq_b=True), window_rms_epsilon=1e-6)
-    opts = inputs["options"]
-    sparse = dict(
-        inputs["attention"],
-        ratio=opts["index_ratio"],
-        start=opts["index_start"],
-        history=inputs["index"]["history"],
-        pool=incoming["pool"],
-        table=incoming["table"],
-        cache_bindings={},
-    )
-    for token in range(8):
-        for half in range(2):
-            for lane in range(5):
-                owner = 30 * (token // 2) + 6 * lane + 3 * (token % 2) + half
-                sparse["cache_bindings"][token, half, lane] = dict(
-                    query=cache.outputs["query"][owner], window=cache.outputs["window"][owner], query_compact=True
-                )
-    if "selection_fa" in incoming:
-        sparse["selection_fa"] = incoming["selection_fa"]
-    else:
-        sparse["ids"] = incoming["ids"]
-    for name in ("pool_binding", "pool_slots", "page_bindings", "page_count"):
-        if name in incoming:
-            sparse[name] = incoming[name]
-    attention = fetch_attention(
-        worker,
-        sparse,
-        device_ids=device_ids,
-        workspace_offset=binding.offset("attention", 40 * MIB),
-        global_offset=binding.next_global_offset,
-    )
-    handles = built["c1_reuse_fa"].register(worker, attention)
-    config = binding.config_for("c1_reuse_fa")
-    binding.complete(
-        worker.submit(lambda orch, _args, _config: attention.launch(orch, handles, config)),
-        registrations=(handles["fetch"], handles["attention"]),
-    )
-    binding.stages["c1_reuse_fa"] = attention
-    binding.next_global_offset = attention.next_global_offset
-    output_ffn(
-        binding,
-        dict(
-            inputs,
-            front=cache,
-            attention=attention.output_endpoints,
-        ),
-        observe_dispatch=observe_dispatch,
-    )
-    binding.outputs["window"] = tuple(cache.outputs["window"][r] for r in sorted(cache.outputs["window"]))
-    binding.outputs["provenance"] = incoming.get("provenance", [])
-    return binding
+    with borrow_selection(binding, incoming) as selections, deployment(binding):
+        reserve_c1(binding, inputs, 25)
+        cache = input_window(binding, dict(inputs, compensated_wq_b=True), window_rms_epsilon=1e-6)
+        opts = inputs["options"]
+        sparse = dict(
+            inputs["attention"],
+            ratio=opts["index_ratio"],
+            start=opts["index_start"],
+            history=inputs["index"]["history"],
+            pool=incoming["pool"],
+            table=incoming["table"],
+            cache_bindings={},
+        )
+        for token in range(8):
+            for half in range(2):
+                for lane in range(5):
+                    owner = 30 * (token // 2) + 6 * lane + 3 * (token % 2) + half
+                    sparse["cache_bindings"][token, half, lane] = dict(
+                        query=cache.outputs["query"][owner], window=cache.outputs["window"][owner], query_compact=True
+                    )
+        if "selection_fa" in incoming:
+            sparse["selection_fa"] = incoming["selection_fa"]
+        else:
+            sparse["ids"] = incoming["ids"]
+        for name in ("pool_binding", "pool_slots", "page_bindings", "page_count"):
+            if name in incoming:
+                sparse[name] = incoming[name]
+        if selections is not None:
+            selections.verify(worker, binding.device_ids, incoming)
+        attention = fetch_attention(
+            worker,
+            sparse,
+            device_ids=device_ids,
+            workspace_offset=binding.offset("attention", 40 * MIB),
+            global_offset=binding.next_global_offset,
+        )
+        handles = built["c1_reuse_fa"].register(worker, attention)
+        config = binding.config_for("c1_reuse_fa")
+        binding.calls.keep(handles["fetch"], handles["attention"])
+
+        def launch(orch, _args, _config):
+            if selections is not None:
+                selections.verify(worker, binding.device_ids, incoming)
+            return attention.launch(orch, handles, config)
+
+        attention.validate()
+        binding.complete(
+            binding.calls.submit(launch, readers=(attention.image,)),
+            registrations=(handles["fetch"], handles["attention"]),
+        )
+        binding.stages["c1_reuse_fa"] = attention
+        binding.next_global_offset = attention.next_global_offset
+        output_ffn(
+            binding,
+            dict(
+                inputs,
+                front=cache,
+                attention=attention.output_endpoints,
+            ),
+            observe_dispatch=observe_dispatch,
+        )
+        binding.outputs["window"] = tuple(cache.outputs["window"][r] for r in sorted(cache.outputs["window"]))
+        binding.outputs["provenance"] = incoming.get("provenance", [])
+        return binding

@@ -34,11 +34,12 @@ The token root cores for both index record types are 0, 3, 30, 33, 60, 63, 90, 9
 | L25 | Fetch 56 → Attention 134 |
 
 Scan publishes selections after the four root PEs join. For each query
-the first ten stripes receive the I32[513] header. The 16 five-Core groups
+stripe zero retains its own I32[513] header and stripes 1 through 9
+receive the same 2052 bytes. The 16 five-Core groups
 each process 32 heads. Lane 0 computes the local window. Lanes 1–4 each
 read up to 128 records of 320 bytes and pass a U32 count to Attention.
 The chain records 80 local headers and 64 record buffers for each Fetch.
-It checks the actual Scan and Fetch bindings, the local page tables,
+It reads each active Scan K/S Endpoint table and checks the actual Fetch bindings, the local page tables,
 the eight split K and scale owners and all 120 candidate copies. The independent
 `l20_cand_pool` comparison is exact and separate from `layer_precision`.
 

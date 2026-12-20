@@ -21,9 +21,32 @@ The deployment's explicit dependencies provide the ordering guarantee.
 use the same [Retrieval operator](../../operators/retrieval/kernels/orchestration/deploy.py).
 Three packed words per Device map the 30 logical blocks to physical Cores.
 Both the launch placement and the 15-Core synchronization groups use this map.
-Each stripe stores 16 U32 byte offsets at `PREFIX = 256` in its SRAM workspace.
-The root uses adjacent offsets to determine each of the 15 summary widths
-for `gather_rows`. The next field begins at byte 320.
+One K138 invocation uses 30 groups of five Tensors followed by three
+scalars. Each Block binds its byte arena for in-place updates and reads
+Q bytes, BF16 weights, U32 split pages and an I32 candidate view.
+The low bit of the Block scalar selects the token's 60-PE Group.
+In the L2 graph the remaining bits encode Group 4 for cache publication
+and final consumption. Independent calls leave these bits clear.
+Only a scoring stripe reads Q and weights in this graph. Other stripes
+use the local control word for the unused input slots. Dense C2 participants
+with no work use only a 16-byte control record. Other roles have 128
+bytes of control and a role-specific allocation. Each active stripe
+has an 80-byte pair of K and scale Endpoints.
+
+For dense Scan, let `v` be the visible position count and
+`B = ceil(v/8)`. Stripe `s` handles blocks from `floor(B*s/15)` through
+`floor(B*(s+1)/15)-1`. Its summary contains at most 512 I32 position IDs
+and the corresponding BF16 scores. The merger writes its local contribution
+directly and gathers nonempty remote contributions in stripe order.
+When the merger differs from the public owner, only the valid header
+prefix returns to the owner. Dense C2 keeps a preinitialized -1 tail.
+C1 publishes the full 2052-byte header at each of ten local Fetch
+receivers, including its original root. Candidate rescoring determines
+valid summary lengths from the actual input header on the device.
+
+The [L2 graph](../layers/l2_c2_full/tensor-shapes.md) connects the
+local K138 completion to paged K134 with an explicit TaskId dependency.
+Only the primary owner of a nonempty cache segment reads its selected IDs.
 
 ## Standalone operators
 

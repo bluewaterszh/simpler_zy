@@ -18,10 +18,11 @@ from simpler import Worker
 from simpler.task_interface import CallConfig
 
 from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_arenas, check_endpoint, check_launches
+from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint
 from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program
 
 from . import application
+from .placement import check_launches, check_placement
 
 
 def _read(worker, address, nbytes):
@@ -102,13 +103,13 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, placement=None, dev
             config.output_prefix = str(work / "capture")
             completion = deployment.launch(entry, config=config)
             completion.wait(timeout=600)
+            check_placement(deployment, range(80), _read, placement=placement)
+            check_launches(config, entry, deployment, runs=1)
             if placement is not None:
-                check_arenas(deployment, placement, range(80))
                 for output in deployment.resident_outputs(completion).values():
                     for rank, endpoint in output["endpoints"].items():
                         child = rank % 4
                         check_endpoint(worker, endpoint, device_ids, child, placement[child][rank // 4])
-                check_launches(config, entry, placement, [20] * 4, group_devices=device_ids)
             return _outputs(deployment)
 
         application.example(case, run, compare)

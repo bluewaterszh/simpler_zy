@@ -9,13 +9,62 @@
 
 """Host input encoding, live SRAM validation and resident completion dependencies."""
 
+import logging
 from contextlib import contextmanager
 
 import numpy as np
 
+from . import fixed_global_regions as storage
+
 CORE_BITS = 5
 CORE_CAPACITY = 1 << CORE_BITS
 CORES_PER_WORD = 64 // CORE_BITS
+
+
+def rollback_batch(batch):
+    """A secondary close failure cannot establish retirement or replace the preparation error."""
+    try:
+        batch.close()
+    except BaseException:
+        storage.quarantine(batch.worker)
+        logging.getLogger(__name__).exception("Failed batch cleanup requires Worker teardown")
+
+
+def retire_registrations(worker, handles, *, cause=None):
+    """Attempt each public token once. An ambiguous result belongs to Worker teardown."""
+    first = cause
+    seen = set()
+    for handle in handles:
+        if id(handle) in seen:
+            continue
+        seen.add(id(handle))
+        try:
+            worker.unregister(handle)
+        except BaseException as error:
+            storage.unresolved_registration(worker, handle, error)
+            if first is None:
+                first = error
+            else:
+                logging.getLogger(__name__).exception("Secondary registration cleanup failure for %r", handle)
+    if cause is None and first is not None:
+        raise first
+
+
+@contextmanager
+def registering(worker, *, owned=None):
+    """Rollback partial registrations before an invocation can take ownership."""
+    if owned is None:
+        owned = []
+
+    def keep(value):
+        owned.extend(value.values() if isinstance(value, dict) else (value,))
+        return value
+
+    try:
+        yield keep
+    except BaseException as error:
+        retire_registrations(worker, reversed(owned), cause=error)
+        raise
 
 
 def core_words(count):

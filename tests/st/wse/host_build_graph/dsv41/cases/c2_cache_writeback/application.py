@@ -12,10 +12,11 @@
 from pathlib import Path
 
 import numpy as np
-from simpler.task_interface import CallConfig
+from simpler.task_interface import CallConfig, DataType
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import verify_full_scan
 from tests.st.wse.host_build_graph.dsv41.common import c1_cache, indexer_qw, tensor_transfer
+from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
 from tests.st.wse.host_build_graph.dsv41.common.deployment import require_die
 from tests.st.wse.host_build_graph.dsv41.common.exchange import native as exchange
 from tests.st.wse.host_build_graph.dsv41.common.index_cache_binding import index_target_spans
@@ -25,7 +26,6 @@ from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program 
 from tests.st.wse.host_build_graph.dsv41.operators.k import program as k
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval import program as retrieval
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import RetrievalMode
-from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import deploy as retrieve
 
 from . import golden
 
@@ -108,12 +108,10 @@ def _scan(worker, query, programs, work, memories, main, index, start, config, s
         device_ids=device_ids,
         build_dir=work / "qw",
     )
-    reg = projection.register(built, build_dir=work / "qw")
     scan, delivery = indexer_qw.prepare_scan(
         worker, projection, memories, device_ids=device_ids, global_offset=projection.next_global_offset
     )
-    delivery_handles = built.exchange.register(worker, delivery.counts, kernel_id=indexer_qw.QW_IDS["gather"])
-    consumer = retrieve(
+    consumer = retrieval.prepare(
         worker,
         dict(scan, main_cache=main, index_cache=index, start=start, ratio=2, observe_scores=True),
         mode=RetrievalMode.C2,
@@ -121,14 +119,20 @@ def _scan(worker, query, programs, work, memories, main, index, start, config, s
         workspace_offset=40 * 1024**2,
         global_offset=delivery.next_global_offset,
     )
-    handles = programs["scan"].register(worker, consumer)
+    reg = projection.register(
+        built, build_dir=work / "qw", delivery_plan=delivery, consumer_plan=consumer, consumer_program=programs["scan"]
+    )
 
     def launch(orch, _args, _config):
         ready = projection.launch_into(orch, reg, config)
-        inputs_ready = delivery.launch(orch, delivery_handles, config, dependencies=ready)
-        consumer.launch(orch, handles, config, dependencies=inputs_ready)
+        retrieval.launch_into(orch, reg.scan_consumer, consumer, config, dependencies=ready)
 
-    completion = worker.submit(launch)
+    projection.validate(reg)
+    delivery.validate()
+    consumer.validate()
+    for image in (*projection.images, *delivery.images):
+        image.retain(worker, consumer.cleanup)
+    completion = projection.submit(reg, launch, batch=consumer.batch)
     reg.retire(completion)
     outputs = dict(
         scan_q=dict(endpoints=indexer_qw.local_scan_q(scan["scan_q"]), dtype="u1", shape=(1, 2176)),
@@ -136,23 +140,14 @@ def _scan(worker, query, programs, work, memories, main, index, start, config, s
         selected_positions=consumer.output_addresses["selected_positions"],
         scan_scores=consumer.output_addresses["scan_scores"],
     )
-    return outputs, dict(
-        query_gathers=len(projection.q_binding.gathers),
-        delivery_members=delivery.members,
-        retrieval=verify_full_scan(worker, consumer),
-    )
-
-
-def _latent_source(producer, completion, owners):
-    """Preserve the compressor's actual SRAM slices in the enclosing scope's owner order."""
-    latent = producer.resident_outputs(completion)["latent_k64"]
-    return dict(
-        latent,
-        owners=owners,
-        **{
-            name: {owner: latent[name][member] for owner, member in zip(owners, latent["owners"], strict=True)}
-            for name in ("addresses", "endpoints")
-        },
+    return (
+        outputs,
+        dict(
+            query_gathers=len(projection.q_binding.gathers),
+            delivery_members=delivery.members,
+            retrieval=verify_full_scan(worker, consumer),
+        ),
+        consumer.batch,
     )
 
 
@@ -220,7 +215,7 @@ def deploy(worker, inputs, *, programs, work, pin=None, config=None, device_ids=
             )
             done = initial.launch(comp_entry, config=_named_config(config, "first_latent"))
             done.wait(timeout=600)
-            latents.append(_latent_source(initial, done, scope_owners[:8]))
+            latents.append(initial.resident_outputs(done, latent_owners=scope_owners[:8])["latent_k64"])
         produced = compressor.prepare(
             worker,
             compressed,
@@ -233,7 +228,7 @@ def deploy(worker, inputs, *, programs, work, pin=None, config=None, device_ids=
         )
         done = produced.launch(comp_entry, config=_named_config(config, "compressor"))
         done.wait(timeout=600)
-        latents.append(_latent_source(produced, done, scope_owners[:8]))
+        latents.append(produced.resident_outputs(done, latent_owners=scope_owners[:8])["latent_k64"])
     outputs, runs = {}, []
     for batch, data in enumerate(batches):
         key_inputs = k.index_key_arguments(
@@ -255,6 +250,7 @@ def deploy(worker, inputs, *, programs, work, pin=None, config=None, device_ids=
                 k_members=scope_owners[:8],
             ),
             memories=memories,
+            placement=(tuple(range(8)), (), (), ()),
             workspace_offset=batch * 256 * 1024,
             global_offset=(128 + batch * 64) * 1024**2,
             device_ids=device_ids,
@@ -270,7 +266,8 @@ def deploy(worker, inputs, *, programs, work, pin=None, config=None, device_ids=
                 writeback_handles=writeback,
             )
 
-        worker.submit(launch).wait(timeout=600)
+        key.validate()
+        key.submit(launch).wait(timeout=600)
         outputs[f"records_{batch}"] = dict(endpoints=(key.outputs["records"],), dtype="u1", shape=(4, 68))
         outputs[f"k_input_{batch}"] = dict(endpoints=key.outputs["input_k64"], dtype="bf16", shape=(128, 64))
         if not latents:
@@ -290,7 +287,10 @@ def deploy(worker, inputs, *, programs, work, pin=None, config=None, device_ids=
         def consume(orch, _args, _config):
             plan.launch(orch, handles, _named_config(config, f"batch_{batch}/read_latest"))
 
-        worker.submit(consume).wait(timeout=600)
+        plan.validate()
+        storage.submit(worker, consume, readers=(*plan.images, c1_cache.index_generation(worker, index))).wait(
+            timeout=600
+        )
         outputs[f"latest_{batch}"] = dict(
             owners=(scope_owners[PROBE_BLOCK],), endpoints=(probe,), dtype="u1", shape=(16, 68)
         )
@@ -299,7 +299,13 @@ def deploy(worker, inputs, *, programs, work, pin=None, config=None, device_ids=
     outputs["compressed_pool"] = dict(outputs["compressed_pool"], owners=(0,))
     scan_report = None
     if "query" in inputs:
-        scan_outputs, scan_report = _scan(
+        for field in outputs.values():
+            if isinstance(field.get("endpoints"), tuple):
+                for endpoint in field["endpoints"]:
+                    memories[endpoint.child].bind_input(
+                        endpoint.tensor(), shape=(endpoint.nbytes,), dtype=DataType.UINT8
+                    )
+        scan_outputs, scan_report, runs[-1]["scan_batch"] = _scan(
             worker,
             inputs["query"],
             programs,

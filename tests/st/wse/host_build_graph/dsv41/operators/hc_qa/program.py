@@ -21,6 +21,8 @@ from ...common.deployment import CORE_LIST_WORDS
 from ...common.host_binding import encode_bf16, preparation
 from .kernels.orchestration import deploy as deployment
 from .kernels.orchestration.deploy import arguments, bind_resident_inputs, resident_endpoints
+from .kernels.orchestration.norm import launch as launch_norm
+from .kernels.orchestration.norm import resident_norm
 
 GROUP_ID_SCALAR = 7 + 4 * CORE_LIST_WORDS
 SCALARS = GROUP_ID_SCALAR + 1
@@ -135,7 +137,7 @@ def invoke(orch, handle, binding, config, *, dependencies=()):
 
 
 def launch(worker, handle, binding, config):
-    return binding["batch"].launch(worker, lambda orch, _args, _config: invoke(orch, handle, binding, config))
+    return launch_norm(worker, binding, lambda orch, _args, _config: invoke(orch, handle, binding, config))
 
 
 def register(worker, platform="wsesim", **kwargs):
@@ -154,4 +156,5 @@ __all__ = [
     "register",
     "bind_resident_inputs",
     "resident_endpoints",
+    "resident_norm",
 ]

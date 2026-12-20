@@ -40,12 +40,12 @@ static constexpr unsigned FrontMembers = 80;
 static constexpr unsigned HiddenShard = 5120 / FrontMembers;
 static constexpr unsigned PanelK = 128;
 
-template <unsigned Cols>
+template <unsigned Cols, unsigned Stride = Cols>
 inline void reduce(uint8_t *local, unsigned pe, uint64_t offset, const peer::Group &lane) {
-    allreduce::Fp32View<2, Cols, Cols> v{at<float>(local, offset) + pe * 2 * Cols};
+    allreduce::Fp32View<2, Cols, Stride> v{at<float>(local, offset) + pe * 2 * Stride};
     pipe_sync();
-    allreduce::sum_inplace<2, Cols, Cols, FrontMembers>(lane, v, allreduce::Phase::Reduce);
-    allreduce::sum_inplace<2, Cols, Cols, FrontMembers>(lane, v, allreduce::Phase::Gather);
+    allreduce::sum_inplace<2, Cols, Stride, FrontMembers>(lane, v, allreduce::Phase::Reduce);
+    allreduce::sum_inplace<2, Cols, Stride, FrontMembers>(lane, v, allreduce::Phase::Gather);
 }
 
 inline const Tensor &tensor(int64_t arg) { return *reinterpret_cast<const Tensor *>(arg); }

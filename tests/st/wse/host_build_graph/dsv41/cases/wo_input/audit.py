@@ -42,6 +42,9 @@ def audit(binding, calls, records=None):
             tags = [t["tag"] for t in record["tensors"]]
         assert scalars[:5] == [child, *devices] and len(scalars) == 20
         roots = scalars[6]
+        assert scalars[7] >> 17 == 0 and scalars[7] & 0xFFFF == binding["remote"][child]
+        if scalars[7] >> 16:
+            assert roots == 16 and not any(binding["remote"])
         assert roots == len(binding["attention"]) and len(fields) == 32 + roots
         assert tags == [TensorArgType.INOUT.value] * 16 + [TensorArgType.INPUT.value] * (16 + roots)
         assert fields[32:] == [ledger.resolve(v.tensor) for v in binding["attention"]]

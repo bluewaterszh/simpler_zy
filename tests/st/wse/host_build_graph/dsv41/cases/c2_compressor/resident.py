@@ -22,27 +22,52 @@ from simpler_setup.runtime_builder import RuntimeBuilder
 from simpler_setup.tools.wse.group_trace import generate_group_trace
 from tests.st.wse.host_build_graph.dsv41.cases.c2_cache_writeback import golden as cache_golden
 from tests.st.wse.host_build_graph.dsv41.cases.common import hc_norm
-from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_arenas, check_endpoint, check_launches
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_main_cache, cache_slots
 from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program
-from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor.kernels.orchestration import layout as L
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program as hc_program
+from tests.st.wse.host_build_graph.dsv41.operators.k import program as key
 
 from . import golden
+from .placement import check_invalid_writers, check_launches, check_placement
 from .runner import _outputs, _read, compare
 
 
-def _check_resident_placement(deployment, placement, members, sources):
-    check_arenas(deployment, placement, members)
-    for batch, plan in enumerate(deployment.metadata["batch_transfers"]):
-        for rank, _, destination, _ in plan.receivers:
-            child, core = deployment.placement[rank]
-            check_endpoint(deployment.worker, destination, deployment.device_ids, child, core)
-            assert destination.address == deployment.addresses[rank] + (L.FOLLOWING if batch else L.X)
-            assert (
-                sources[batch]["shards"][rank]["endpoint"]
-                is deployment.metadata["batch_bindings"][batch]["shards"][rank]["endpoint"]
-            )
+def _check_publication(deployment, run, previous):
+    source = deployment.resident_outputs(run)["latent_k64"]
+    if previous is None:
+        return run, source
+    previous_run, old = previous
+    assert previous_run is not run
+    assert old["addresses"] == source["addresses"]
+    with pytest.raises(ValueError, match="completion"):
+        deployment.resident_outputs(previous_run)
+    control = cache_golden.make_inputs("key_midpoints")
+    inputs = key.index_key_arguments(
+        (*control["key_parameters"], control["batches"][0]["rotation"]), np.zeros((128, 128), "<u2"), rows=4
+    )
+    worker = deployment.worker
+    with pytest.MonkeyPatch.context() as guard:
+        guard.setattr(worker, "submit", lambda *a, **kw: pytest.fail("stale K64 reached submit"))
+        guard.setattr(worker, "copy_to", lambda *a, **kw: pytest.fail("stale K64 reached upload"))
+        with pytest.raises(ValueError, match="generation"):
+            key.prepare(worker, dict(inputs, latent_k64=old), device_ids=deployment.device_ids)
+    return run, source
+
+
+def _check_norm_sources(worker, inputs, sources, device_ids):
+    first, second = sources
+    mixed = dict(first, shards=list(first["shards"]))
+    mixed["shards"][-1] = dict(mixed["shards"][-1], endpoint=second["shards"][-1]["endpoint"])
+    with pytest.MonkeyPatch.context() as guard:
+        guard.setattr(worker, "copy_to", lambda *a, **kw: pytest.fail("wrong HC source reached upload"))
+        guard.setattr(worker, "submit", lambda *a, **kw: pytest.fail("wrong HC source reached submit"))
+        for bad in (
+            mixed,
+            dict(first, completion=second["completion"]),
+            dict(first, publication=second["publication"]),
+        ):
+            with pytest.raises(ValueError, match="HC norm"):
+                program.prepare(worker, dict(inputs, norm=bad), device_ids=device_ids)
 
 
 def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=None, device_ids=(0, 1, 2, 3)):
@@ -81,6 +106,7 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=
         if count == 2:
             logical["following"] = values[1]
             inputs["following"] = sources[1]
+            _check_norm_sources(worker, inputs, sources, device_ids)
         members = [4 * (rank // 4) + (1, 0, 2, 3)[rank % 4] for rank in range(80)] if count == 2 else list(range(80))
         assert [sum(owner % 4 == child for owner in members) for child in range(4)] == [20] * 4
         cache = None
@@ -147,7 +173,8 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=
             )
             np.testing.assert_array_equal(observed, readbacks[batch])
         # The same deterministic producer is live; prepare must fence it before control access.
-        sources[-1]["completion"] = hc_program.launch(worker, producer_entry, producer, config)
+        completion = hc_program.launch(worker, producer_entry, producer, config)
+        sources[-1].update(hc_program.resident_norm(producer, completion))
         deployment = program.prepare(
             worker,
             inputs,
@@ -157,12 +184,17 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=
             pto_isa_root=pin,
             device_ids=device_ids,
         )
+        if cache is not None:
+            check_invalid_writers(deployment, entry)
         cache_checks = []
         expected = golden.reference(logical)
+        previous_output = None
         for round_index in range(2):
-            deployment.launch(entry, config=config).wait(timeout=600)
+            run = deployment.launch(entry, config=config)
+            run.wait(timeout=600)
+            previous_output = _check_publication(deployment, run, previous_output)
             if logical["start"] & 1:
-                carry = np.frombuffer(_read(worker, deployment.addresses[0] + L.CARRY, 4096), "<f4").reshape(2, 512)
+                carry = np.frombuffer(_read(worker, deployment.fields[0, "carry"].address, 4096), "<f4").reshape(2, 512)
                 np.testing.assert_array_equal(carry, logical["state"])
             actual = _outputs(deployment)
             for name, value in expected.items():
@@ -198,9 +230,8 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=
                 axis=1,
             )
             np.testing.assert_array_equal(observed, readbacks[batch])
-        if placement is not None:
-            _check_resident_placement(deployment, placement, members, sources)
-            check_launches(config, entry, placement, [20] * (2 * (3 * count + 1)), group_devices=device_ids)
+        check_placement(deployment, members, _read, placement=placement, sources=sources)
+        check_launches(config, entry, deployment, runs=2)
         sync = {"status": "not requested"}
         if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1":
             trace = generate_group_trace(work / "capture")

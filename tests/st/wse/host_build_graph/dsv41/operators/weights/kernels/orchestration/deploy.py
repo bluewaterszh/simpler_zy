@@ -7,284 +7,423 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Native source allocations, bindings and explicit completion dependencies."""
+"""Prepare K64 operands, row owners and their physical SRAM tables."""
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 
 import numpy as np
-from simpler.task_interface import CallConfig, DataType, TaskArgs, TaskHandle, TensorArgType
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from .....common import host_binding, peer_binding, tensor_transfer
-from .....common.deployment import pack_core_list, place_blocks, require_die
+from .....common import fixed_global_regions as storage
+from .....common import host_binding, peer_binding
+from .....common.deployment import allocate_frames, pack_core_list, place_blocks, require_die
 from .....common.exchange import native as exchange
+from .....common.tensor_transfer import Endpoint
 from . import layout as L
 from .upstream_input import transfers, validate_source
-
-
-def _upload(worker, address, payload):
-    buffer = worker.create_buffer(len(payload))
-    try:
-        buffer.host_view()[:] = payload
-        worker.copy_to(address, buffer)
-    finally:
-        worker.release_buffer(buffer)
-
-
-def _packed(values, width, per_word, words):
-    result = [0] * words
-    for i, value in enumerate(values):
-        result[i // per_word] |= int(value) << (width * (i % per_word))
-    return result
-
-
-def _native(worker, images, members, devices, global_offset, arena_offset, *, core_rows, input_offset, live=()):
-    memories = require_die(worker, devices)
-    if len(members) != 80 or len(set(members)) != 80 or any(type(o) is not int or not 0 <= o < 120 for o in members):
-        raise ValueError("requires eighty distinct source logical owners")
-    placement = list(place_blocks(((owner % 4, owner // 4) for owner in members), core_rows))
-    ranks = [[r for r, p in enumerate(placement) if p[0] == child] for child in range(4)]
-    if any(len(r) != 20 for r in ranks):
-        raise ValueError("source placement requires twenty participants per Device")
-    addresses = [memories[child].get_base_addr(coreid=core) + arena_offset for child, core in placement]
-    sources = [
-        tensor_transfer.Endpoint(address, L.ARENA, child, core, devices[child])
-        for address, (child, core) in zip(addresses, placement, strict=True)
-    ]
-    host_binding.validate(
-        memories,
-        devices,
-        live=live,
-        writes=[(f"weights_arena[{rank}]", source) for rank, source in enumerate(sources)],
-    )
-    binding = peer_binding.prepare_peers(
-        worker,
-        sources,
-        memories,
-        consumer_devices=devices,
-        global_offset=global_offset,
-        device_ids=devices,
-    )
-    for address, image in zip(addresses, images, strict=True):
-        _upload(worker, address + input_offset, bytes(image))
-    transport = binding.transport
-    return memories, placement, ranks, addresses, transport, binding
-
-
-@dataclass
-class Deployment:
-    worker: object
-    device_ids: tuple
-    placement: list
-    ranks: list
-    addresses: list
-    transport: list
-    binding: object
-    outputs: dict
-    options: dict
-    transfers: object = None
-    transfer_program: object = None
-    metadata: dict = field(default_factory=dict)
-    input_dependencies: tuple = ()
-    deferred_input: bool = False
-
-    def _phase(self, orch, entry, config, phase, options, dependencies):
-        bindings = []
-        for child, ranks in enumerate(self.ranks):
-            args = TaskArgs()
-            for rank in ranks:
-                args.add_tensor(
-                    self.addresses[rank].tensor(shapes=(L.ARENA,), dtype=DataType.UINT8),
-                    TensorArgType.INOUT,
-                )
-            args.add_tensor(self.binding.endpoints[child], TensorArgType.INPUT)
-            args.add_tensor(self.transport[child], TensorArgType.INOUT)
-            for value in (self.options["kernel_id"], phase, *options):
-                args.add_scalar(int(value))
-            for value in pack_core_list(self.placement[r][1] for r in ranks) + _packed(ranks, 7, 9, 3):
-                args.add_scalar(value)
-            for dep in dependencies:
-                args.add_dep(dep)
-            bindings.append(args)
-        return orch.submit_next_level_group(entry, bindings, config, workers=list(range(4)))
-
-    @property
-    def weight(self):
-        rank = self.options["owner"]
-        child, core = self.placement[rank]
-        return tensor_transfer.Endpoint(self.addresses[rank] + L.RESULT, 512, child, core, self.device_ids[child])
-
-    @property
-    def next_global_offset(self):
-        return (self.transfers or self.binding).next_global_offset
-
-    def output_bindings(self):
-        return {
-            name: [(self.addresses[rank] + offset, nbytes) for rank, offset, nbytes in views]
-            for name, views in self.outputs.items()
-        }
-
-    def _resident(self, source, members, memories, count, kernel_id, *, build_dir, pto_isa_root):
-        self.input_dependencies = source["dependencies"]
-        self.deferred_input = source.get("producer_stage") is not None
-        regions, spans = transfers(source, members, memories, count)
-        receivers = []
-        occupied = set(self.placement)
-        free = iter((child, core) for core in range(30) for child in range(4) if (child, core) not in occupied)
-        for owner in range(count):
-            if owner in members:
-                rank = members.index(owner)
-                child, core = self.placement[rank]
-                address = self.addresses[rank] + L.XP
-            else:
-                child, core = next(free)
-                address = memories[child].get_base_addr(coreid=core)
-            dst = tensor_transfer.Endpoint(address, 1024, child, core, self.device_ids[child])
-            receivers.append((owner, dst, dst, spans[owner]))
-        self.transfers = exchange.prepare_regions(
-            self.worker,
-            regions,
-            receivers,
-            memories,
-            members=count,
-            global_offset=self.binding.next_global_offset,
-            device_ids=self.device_ids,
-            kernel_id=kernel_id,
-        )
-        self.transfer_program = exchange.build(build_dir=build_dir, pto_isa_root=pto_isa_root)
-
-    def register_transport(self):
-        """Register static common transport before entering an orchestration callback."""
-        if self.transfers is None:
-            return None
-        return self.transfer_program.register(self.worker, self.transfers.counts, kernel_id=self.transfers.kernel_id)
-
-    def launch_into(
-        self, orch, entry, config=None, *, dependencies=(), producer_dependencies=(), transfer_handles=None
-    ):
-        """Append original transport and three phases to the caller's native task stream."""
-        config = config or CallConfig()
-        dependencies = tuple(dependencies)
-        producer_dependencies = tuple(producer_dependencies)
-        if any(not isinstance(handle, TaskHandle) for handle in (*dependencies, *producer_dependencies)):
-            raise TypeError("weights dependencies must be actual native TaskHandles")
-        if self.deferred_input and not producer_dependencies:
-            raise ValueError("weights producer stage requires explicit producer TaskHandles")
-        previous = (*producer_dependencies, *dependencies, *self.input_dependencies)
-        if self.transfers is not None:
-            if transfer_handles is None:
-                raise ValueError("weights resident input requires pre-registered common transport handles")
-            previous = self.transfers.launch(orch, transfer_handles, config, dependencies=previous)
-        for phase in range(3):
-            previous = (
-                self._phase(orch, entry, config, phase, (self.options["mode"], self.options["owner"]), previous),
-            )
-        return previous
-
-    def launch(self, entry, *, config=None):
-        config = config or CallConfig()
-        handles = self.register_transport()
-        return self.worker.submit(
-            lambda orch, _args, _config: self.launch_into(orch, entry, config, transfer_handles=handles)
-        )
-
 
 OWNER = 37
 
 
-def pack_projection_input(data):
-    x = np.asarray(data["x"], dtype="<u2")
-    w = np.asarray(data["w"], dtype="<u2")
-    if x.shape != (8, 64) or w.shape != (64, 32):
-        raise ValueError("expected BF16 X[8,64] and W[64,32]")
-    packed = np.zeros((64, 64), "<u2")
-    packed[:8] = x
-    return dict(xp=packed, wt=w.T.copy())
-
-
 def mapping(config):
-    members = list(config.get("weight_members", range(80)))
+    members = tuple(config.get("weight_members", range(L.RANKS)))
     owner = config.get("weight_owner", OWNER)
-    if len(members) != 80 or len(set(members)) != 80 or owner not in members:
+    if (
+        len(members) != L.RANKS
+        or any(type(m) is not int or m < 0 for m in members)
+        or len(set(members)) != L.RANKS
+        or type(owner) is not int
+        or owner not in members
+    ):
         raise ValueError("invalid weights membership/owner")
     return members, owner
 
 
-def prepare(  # noqa: PLR0912
-    worker,
-    inputs,
-    *,
-    device_ids=(0, 1, 2, 3),
-    placement=None,
-    global_offset=8 * 1024 * 1024,
-    arena_offset=16 * 1024 * 1024,
-    build_dir=None,
-    pto_isa_root=None,
-):
+def _resident_slots(norm):
+    """Reserve each available norm Core once, then fill the remaining K64 ranks."""
+    chosen = [None] * L.RANKS
+    used = [set() for _ in range(4)]
+    for rank, ep in enumerate(norm):
+        row = used[ep.child]
+        if len(row) < L.BLOCKS and ep.core not in row:
+            chosen[rank] = (ep.child, ep.core)
+            row.add(ep.core)
+    for rank, slot in enumerate(chosen):
+        if slot is not None:
+            continue
+        child = min(
+            (c for c, row in enumerate(used) if len(row) < L.BLOCKS),
+            key=lambda c: (c != norm[rank].child, c != rank % 4, c),
+        )
+        core = next(k for k in range(30) if k not in used[child])
+        chosen[rank] = (child, core)
+        used[child].add(core)
+    return tuple(chosen)
+
+
+def _locations(inputs, placement, norm):
     members, owner = mapping(inputs)
     count = inputs.get("resident_cores", 120)
     if type(count) is not int or not 80 <= count <= 120 or max(members) >= count:
         raise ValueError("weights membership exceeds the resident scope")
-    pipeline = inputs["mode"] == "projection_pipeline"
+    if norm is not None and placement is None and "weight_members" not in inputs:
+        slots = _resident_slots(norm)
+    else:
+        slots = tuple(place_blocks(((m % 4, m // 4) for m in members), placement))
+    ranks = tuple(tuple(r for r, (child, _) in enumerate(slots) if child == c) for c in range(4))
+    if len(set(slots)) != L.RANKS or any(len(row) != L.BLOCKS for row in ranks):
+        raise ValueError("source placement requires twenty participants per Device")
+    return members, members.index(owner), slots, ranks
+
+
+def _arguments(placement, ranks, arenas, operands, devices, kernel, group):
+    scalars = [L.BLOCKS, 0, kernel, group, *devices]
+    for row in ranks:
+        scalars.extend(pack_core_list(placement[r][1] for r in row))
+    result = []
+    for row in ranks:
+        a = TaskArgs()
+        for rank in row:
+            a.add_tensor(arenas[rank].tensor(), TensorArgType.INOUT)
+            a.add_tensor(operands[rank], TensorArgType.INPUT)
+        for value in scalars:
+            a.add_scalar(value)
+        result.append(a)
+    return tuple(result)
+
+
+def _view(batch, endpoint):
+    return batch.view(endpoint.tensor(), child=endpoint.child, core=endpoint.core, address=endpoint.address)
+
+
+@dataclass
+class Prepared:
+    worker: object
+    device_ids: tuple
+    placement: tuple
+    ranks: tuple
+    frames: tuple
+    arenas: tuple
+    allocations: tuple
+    arguments: tuple
+    inputs: tuple
+    partials: tuple
+    reduced: tuple
+    weight: Endpoint
+    tables: tuple
+    owner: int
+    writes: tuple
+    cleanup: ExitStack
+    uploads: object = None
+    transfers: object = None
+    next_global_offset: int = 0
+    input_dependencies: tuple = ()
+    deferred_input: bool = False
+    original: tuple = field(init=False, repr=False)
+
+    def _signature(self):
+        return (
+            self.worker,
+            self.device_ids,
+            self.placement,
+            self.ranks,
+            self.arenas,
+            self.allocations,
+            tuple(storage.arguments(a) for a in self.arguments),
+            self.inputs,
+            self.partials,
+            self.reduced,
+            self.weight,
+            self.tables,
+            self.owner,
+            self.writes,
+            self.uploads,
+            self.transfers,
+            self.input_dependencies,
+            self.deferred_input,
+            tuple((f.control(), tuple(f.offsets.items()), f.extent) for f in self.frames),
+        )
+
+    def __post_init__(self):
+        self.original = self._signature()
+
+    @property
+    def addresses(self):
+        return tuple(a.address for a in self.arenas)
+
+    @property
+    def images(self):
+        return (self.uploads.image,)
+
+    def validate(self):
+        if self._signature() != self.original:
+            raise ValueError("weights changed its prepared operands")
+        if self.uploads is not None:
+            self.uploads.verify()
+            storage.preflight(self.worker, self.writes)
+        if self.transfers is not None:
+            self.transfers.validate()
+
+    def output_bindings(self):
+        return {"weights": [(self.weight.address, self.weight.nbytes)]}
+
+
+def _transport(worker, source, members, memories, count, targets, uploads, devices, cursor, kernel_id):
+    regions, spans = transfers(source, members, memories, count)
+    remote = {
+        r
+        for r, (target, shard) in enumerate(zip(targets, source["shards"], strict=True))
+        if not host_binding.same_span(target, shard["endpoint"].slice(0, 1024))
+    }
+    if not remote:
+        return None
+    used = {source["shards"][r]["owner"] for r in remote}
+    occupied = {(ep.child, ep.core) for ep in targets}
+    free = iter((c, k) for k in range(30) for c in range(4) if (c, k) not in occupied)
+    receivers = []
+    for owner in range(count):
+        if owner in members:
+            r = members.index(owner)
+            target = targets[r]
+            pieces = spans[owner] if r in remote else ()
+        else:
+            child, core = next(free)
+            target = Endpoint(memories[child].get_base_addr(coreid=core), 1, child, core, devices[child])
+            pieces = ()
+        receivers.append((owner, target, target, pieces))
+    return exchange.prepare_regions(
+        worker,
+        [p for p in regions if p.member in used],
+        receivers,
+        memories,
+        members=count,
+        device_ids=devices,
+        global_offset=cursor,
+        kernel_id=kernel_id,
+        _pending=uploads,
+    )
+
+
+def _normalized(worker, inputs, batch, norm_operands, projection):
+    source = None
+    norm = None
+    if norm_operands is not None:
+        if (
+            batch is None
+            or batch.worker is not worker
+            or len(norm_operands) != 80
+            or inputs.get("input_source") is not None
+        ):
+            raise ValueError("weights needs one same-batch norm view per rank")
+        for operand in norm_operands:
+            if (
+                not operand.contiguous
+                or operand.address is None
+                or tuple(operand.tensor.shapes) != (8, 64)
+                or DataType(operand.tensor.dtype) != DataType.BFLOAT16
+                or operand.nbytes != 1024
+            ):
+                raise ValueError("weights requires BF16[8,64] norm shards")
+            batch.retain(operand)
+        norm = tuple(Endpoint(v.address, v.nbytes, v.child, v.core, v.device) for v in norm_operands)
+    elif inputs.get("input_source") is not None:
+        source = validate_source(worker, inputs["input_source"])
+        norm = tuple(s["endpoint"] for s in source["shards"])
+    if norm is not None and not projection:
+        raise ValueError("bound X requires projection_pipeline")
+    return source, norm
+
+
+def _allocate(batch, worker, memories, devices, plans, slots, ranks, arena_offset):
+    cleanup = ExitStack()
+    if batch is None:
+        uploads = peer_binding.Uploads(worker, memories, devices)
+        addresses = [memories[c].get_base_addr(coreid=k) + arena_offset for c, k in slots]
+    else:
+        uploads = None
+        alloc, cleanup = allocate_frames(
+            batch,
+            memories,
+            [[slots[r][1] for r in row] for row in ranks],
+            [[plans[r].extent for r in row] for row in ranks],
+        )
+        addresses = [None] * 80
+        for row, allocated in zip(ranks, alloc, strict=True):
+            for rank, address in zip(row, allocated, strict=True):
+                addresses[rank] = address
+    full = tuple(Endpoint(a, p.extent, c, k, devices[c]) for a, p, (c, k) in zip(addresses, plans, slots, strict=True))
+    arenas = tuple(e.slice(0, p.size) for e, p in zip(full, plans, strict=True))
+    return arenas, full, cleanup, uploads
+
+
+def _writers(batch, uploads, memories, plans, arenas, writes, tables):
+    def write(ep, payload):
+        if len(payload) != ep.nbytes:
+            raise ValueError("weights physical span differs from encoded bytes")
+        if batch is None:
+            uploads.add(exchange.upload, ep.address, payload)
+        else:
+            batch.write(_view(batch, ep), payload)
+
+    def output(ep):
+        writes.append(storage.region("weights output", ep.address, ep.nbytes))
+        if batch is not None:
+            batch.runtime_write(_view(batch, ep))
+
+    def table(rank, name, sources):
+        target = arenas[rank].slice(plans[rank].offsets[name], len(sources) * peer_binding.ENDPOINT_BYTES)
+        tables.append((name, rank, target, sources))
+        if batch is None:
+            if not all(peer_binding.sram_visible(memories[target.child], e) for e in sources):
+                raise ValueError("weights peer must be visible in the shared SRAM domain")
+            write(
+                target,
+                b"".join(peer_binding._encode_endpoint(e.address.base, e.nbytes, e.device_id, e.core) for e in sources),
+            )
+        else:
+            peer_binding.prepare_sram_peers(
+                batch, name=name, sources=[_view(batch, e) for e in sources], targets=[_view(batch, target)]
+            )
+
+    return write, output, table
+
+
+def _validate_options(inputs, arena_offset, group_id):
+    projection = inputs["mode"] == "projection_pipeline"
     if inputs["mode"] not in ("projection_pipeline", "sum_fixture"):
         raise ValueError("unknown weights mode")
+    if type(arena_offset) is not int or arena_offset < 0 or arena_offset % 64:
+        raise ValueError("weights requires an aligned nonnegative arena offset")
+    kernel = inputs.get("kernel_id", 0)
+    if type(kernel) is not int or not 0 <= kernel <= 0xFFFFFFFF or type(group_id) is not int or not 0 <= group_id < 8:
+        raise ValueError("invalid weights kernel or Group ID")
+    return projection, kernel
+
+
+def prepare(
+    worker,
+    inputs,
+    *,
+    device_ids,
+    placement=None,
+    global_offset=0,
+    arena_offset=0,
+    batch=None,
+    norm_operands=None,
+    group_id=3,
+    binding_type=Prepared,
+):
+    devices = tuple(device_ids)
+    projection, kernel = _validate_options(inputs, arena_offset, group_id)
+    source, norm = _normalized(worker, inputs, batch, norm_operands, projection)
+    memories = tuple(require_die(worker, devices))
+    members, owner, slots, ranks = _locations(inputs, placement, norm)
     fixtures = inputs["fixtures"]
     if len(fixtures) != 80:
         raise ValueError("one logical input per member required")
-    start, end = (L.XP, L.PARTIAL) if pipeline else (L.PARTIAL, L.RESULT)
-    images = [bytearray(end - start) for _ in range(80)]
-    for image, data in zip(images, fixtures, strict=True):
-        if pipeline:
-            if np.shape(data["w"]) != (64, 32):
+    local = tuple(
+        norm is not None
+        and (norm[r].child, norm[r].core) == slots[r]
+        and (source is None or source["shards"][r].get("row_stride_bytes", 128) == 128)
+        for r in range(80)
+    )
+    if batch is not None and not all(local):
+        raise ValueError("weights requires local normalized-X for every projected rank")
+    plans = tuple(
+        L.frame(r, owner, devices[child], projection=projection, input_bytes=not local[r])
+        for r, (child, _) in enumerate(slots)
+    )
+    arenas, full, cleanup, uploads = _allocate(batch, worker, memories, devices, plans, slots, ranks, arena_offset)
+    live = [(f"norm[{i}]", e) for i, e in enumerate(norm or ())]
+    host_binding.validate(memories, devices, live=live, writes=[(f"weights[{i}]", e) for i, e in enumerate(full)])
+    storage.preflight(worker, (storage.region("weights", e.address, e.nbytes) for e in full), disjoint=True)
+    writes = []
+    tables = []
+
+    write, output, table = _writers(batch, uploads, memories, plans, arenas, writes, tables)
+    targets = []
+    operands = []
+    partials = []
+    for r, (f, e, data) in enumerate(zip(plans, full, fixtures, strict=True)):
+        write(e.slice(0, L.CONTROL.size), f.control())
+        if projection:
+            w = np.asarray(data["w"], dtype="<u2")
+            if w.shape != (64, 32):
                 raise ValueError("expected BF16 W[64,32]")
-            packed = (
-                pack_projection_input(data)
-                if inputs.get("input_source") is None
-                else dict(
-                    xp=np.zeros((64, 64), "<u2"),
-                    wt=np.asarray(data["w"], "<u2").T.copy(),
-                )
+            write(e.slice(f.offsets["wt"], 4096), w.T.tobytes())
+            target = norm[r].slice(0, 1024) if local[r] else e.slice(f.offsets["input"], 1024)
+            if norm is None:
+                x = np.asarray(data["x"], dtype="<u2")
+                if x.shape != (8, 64):
+                    raise ValueError("expected BF16 X[8,64]")
+                write(target, x.tobytes())
+            partial = e.slice(f.offsets["partial"], 1024)
+            output(partial)
+            operands.append(
+                norm_operands[r].tensor
+                if norm_operands is not None
+                else target.tensor(shapes=(8, 64), dtype=DataType.BFLOAT16)
             )
-            image[L.XP : L.XP + 8192] = packed["xp"].tobytes()
-            image[L.WT : L.WT + 4096] = packed["wt"].tobytes()
         else:
-            image[:] = np.ascontiguousarray(data, dtype="<f4").reshape(8, 32).tobytes()
-    live = []
-    if inputs.get("input_source") is not None:
-        if not pipeline:
-            raise ValueError("bound X requires projection_pipeline")
-        source = validate_source(worker, inputs["input_source"])
-        live = [(f"norm[{rank}]", shard["endpoint"]) for rank, shard in enumerate(source["shards"])]
-    core_rows = placement
-    memories, placement, ranks, addresses, transport, binding = _native(
-        worker,
-        images,
-        members,
-        tuple(device_ids),
-        global_offset,
-        arena_offset,
-        live=live,
-        core_rows=core_rows,
-        input_offset=start,
-    )
-    result = Deployment(
-        worker,
-        tuple(device_ids),
-        placement,
-        ranks,
-        addresses,
-        transport,
-        binding,
-        {"weights": [(members.index(owner), L.RESULT, 512)]},
-        dict(mode=pipeline, owner=members.index(owner), kernel_id=inputs.get("kernel_id", 0)),
-    )
-    if inputs.get("input_source") is not None:
-        result._resident(
+            target = e.slice(f.offsets["input"], 1024)
+            write(target, np.ascontiguousarray(data, dtype="<f4").reshape(8, 32).tobytes())
+            partial = target
+            if f.row < 8:
+                output(e.slice(f.offsets["partial"], 1024 if r == owner else 128))
+            operands.append(target.tensor(shapes=(8, 32), dtype=DataType.FLOAT32))
+        targets.append(target)
+        partials.append(partial)
+    reduced = []
+    for row in range(8):
+        rank = (owner + row) % 80
+        table(rank, "reduction", tuple(ep.slice(128 * row, 128) for ep in partials))
+        reduced.append(arenas[rank].slice(plans[rank].reduced_offset(), 128))
+    table(owner, "gather", tuple(reduced[1:]))
+    result = arenas[owner].slice(plans[owner].offsets["result"], 512)
+    output(result)
+    options = {}
+    if source is not None:
+        if not source["dependencies"] and source.get("producer_stage") is None:
+            uploads.borrow(norm)
+        plan = _transport(
+            worker,
             source,
             members,
             memories,
-            count,
+            inputs.get("resident_cores", 120),
+            targets,
+            uploads,
+            devices,
+            global_offset,
             inputs.get("gather_kernel_id", 1),
-            build_dir=build_dir,
-            pto_isa_root=pto_isa_root,
         )
-    return result
+        if plan is not None:
+            uploads.overwrite(plan.writes)
+            global_offset = plan.next_global_offset
+        options.update(
+            transfers=plan,
+            input_dependencies=source["dependencies"],
+            deferred_input=source.get("producer_stage") is not None,
+        )
+    return binding_type(
+        worker,
+        devices,
+        slots,
+        ranks,
+        plans,
+        arenas,
+        full,
+        _arguments(slots, ranks, arenas, operands, devices, kernel, group_id),
+        tuple(targets),
+        tuple(partials),
+        tuple(reduced),
+        result,
+        tuple(tables),
+        owner,
+        tuple(writes),
+        cleanup,
+        uploads=uploads,
+        next_global_offset=global_offset,
+        **options,
+    )

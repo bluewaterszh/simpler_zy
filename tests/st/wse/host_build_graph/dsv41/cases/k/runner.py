@@ -9,6 +9,7 @@
 
 import json
 import os
+import struct
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +21,7 @@ from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_groups, read
 from tests.st.wse.host_build_graph.dsv41.cases.k import pipeline_case
 from tests.st.wse.host_build_graph.dsv41.common import c1_cache, tensor_transfer
+from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import RegionPlan, upload
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Edge, Endpoint
 from tests.st.wse.host_build_graph.dsv41.operators.k import program
@@ -100,6 +102,65 @@ def _binding_mode(worker, inputs, mode, memories, *, device_ids=(0, 1, 2, 3)):
     return prepared, producer, cache
 
 
+def _check_reductions(worker, binding):
+    owner = binding.members.index(binding.owner)
+    record = struct.Struct("<QQQIIII")
+    for r, core in enumerate(binding.cores):
+        fields = binding.fields
+        frame = binding.frames[r]
+        assert (frame.device_id, frame.core) == (binding.device_ids[0], core)
+        header = read(worker, fields[r, "header"], "<u4", (16,))
+        tile = read(worker, fields[r, "x"], "<u2", (128, 64))
+        assert not np.any(tile[binding.rows :])
+        if (r - owner) % 8 >= binding.rows:
+            assert not header[2] and (r, "sum_table") not in fields
+            continue
+        directory = fields[r, "sum_table"]
+        assert directory.address == frame.address + int(header[2])
+        table = read(worker, directory, "u1", (8 * record.size,)).tobytes()
+        for i in range(8):
+            source = fields[i, "partial"]
+            assert record.unpack_from(table, i * record.size) == (
+                source.address.base,
+                0,
+                binding.rows * 512,
+                binding.device_ids[0],
+                binding.cores[i],
+                1,
+                0,
+            )
+
+
+def _check_k_preflight(worker, inputs, devices, binding):
+    tables = [e for (_, name), e in binding.fields.items() if name == "sum_table"]
+    assert len(tables) == 8 and all(e.nbytes == 8 * 40 for e in tables)
+    with pytest.MonkeyPatch.context() as guard:
+
+        def reject(*args, **kwargs):
+            pytest.fail("K copied or submitted before validating all directories")
+
+        guard.setattr(worker, "copy_to", reject)
+        guard.setattr(worker, "submit", reject)
+        for address in (tables[0].address, tables[-1].address + (tables[-1].nbytes - 1)):
+            byte = storage.region("busy table", address, 1)
+            with storage.reservation(worker, [byte]), pytest.raises(ValueError, match="overlaps retained"):
+                program.prepare(worker, inputs, device_ids=devices)
+
+
+def _check_changed_wk(worker, binding, inputs):
+    # After the completed operator's final read, replace the real field in place.
+    address = binding.fields[0, "wk"].address
+    wk = bytearray(np.ascontiguousarray(inputs["wk"][:, :64]).tobytes())
+    wk[0] ^= 1
+    upload(worker, address, wk)
+    with pytest.raises(ValueError, match="generation"):
+        binding.validate()
+    with pytest.MonkeyPatch.context() as guard:
+        guard.setattr(worker, "submit", lambda *args, **kwargs: pytest.fail("stale WK reached submit"))
+        with pytest.raises(ValueError, match="generation"):
+            binding.submit(lambda *_: None)
+
+
 def _check_cache(worker, cache, inputs):
     records = pipeline_case.reference(inputs)["k_pipeline_records"][0]
     split_slots = (252, 253, 254, 255, 0, 1, 2, 3)
@@ -163,7 +224,10 @@ def run_case(
             cache = None
             if source_mode is not None:
                 inputs, producer, cache = _binding_mode(worker, inputs, source_mode, memories, device_ids=device_ids)
+            probe = case == "pipeline" and not evidence and placement is None and source_mode is None
             binding = program.prepare(worker, inputs, device_ids=device_ids, placement=placement)
+            if probe:
+                _check_k_preflight(worker, inputs, device_ids, binding)
             if placement is not None:
                 assert tuple(loc[1] for loc in binding.placement.values()) == placement[0]
             config = CallConfig()
@@ -190,7 +254,9 @@ def run_case(
                     writeback_handles=writeback_handles,
                 )
 
-            worker.submit(launch).wait(timeout=600)
+            if producer is not None:
+                producer.validate()
+            binding.submit(launch).wait(timeout=600)
             if cache is not None:
                 _check_cache(worker, cache, inputs)
             publications = set()
@@ -228,6 +294,7 @@ def run_case(
                 )
             )
             if binding.pipeline:
+                _check_reductions(worker, binding)
                 owner = binding.members.index(binding.owner)
                 rows = inputs["x"].shape[0]
                 result = {}
@@ -237,7 +304,10 @@ def run_case(
                     ("output", "bf16", (rows, 128)),
                     ("records", "u1", (rows, 68)),
                 ):
-                    result["k_pipeline_" + name] = read(worker, binding.fields[owner, name], dtype, shape)[:rows][None]
+                    endpoint = binding.fields[owner, name] if name == "partial" else binding.outputs[name]
+                    result["k_pipeline_" + name] = read(worker, endpoint, dtype, shape)[:rows][None]
+                if probe:
+                    _check_changed_wk(worker, binding, inputs)
                 return result
             result = {}
             for name, shape, dtype in (

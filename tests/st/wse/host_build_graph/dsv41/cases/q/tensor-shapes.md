@@ -39,6 +39,12 @@ one input load. Mode 2 assigns heads `pe, pe+4, ...` and encodes four groups of 
 per head with E2M1 nearest-even rounding. Explicit Hadamard modes 0 and 1
 apply the supplied BF16 transform and FP32 scaling before encoding.
 Each head occupies 64 code bytes followed by four E8M0 bytes.
+After FP4 conversion the producing PE uses `TUNPACK` to select all
+four bytes of each word in logical channel order. The even channel
+occupies the low nibble. A U8 store writes all 16 bytes of each group
+without reading the previous contents. Mode 2 writes one M32 row at
+a time. Modes 0 and 1 write up to 16 active M16 rows at a 68-byte pitch.
+The store skips inactive rows and leaves all four scale bytes untouched.
 
 Each owner reserves 64 guard bytes on both sides of its records.
 For 32 heads, token `t` starts at `records + 64 + 2176*t`. The default

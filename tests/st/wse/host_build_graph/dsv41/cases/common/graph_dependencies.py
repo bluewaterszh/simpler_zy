@@ -38,20 +38,29 @@ def _path(graph, start, targets):
     return None
 
 
-def _assert_attention_inputs(tasks, explicit):
+def _assert_attention_inputs(tasks, explicit, *, separate_attention):
     def task_id(*kernels):
         matches = [_task_id(t["task_id"]) for t in tasks if set(kernels).intersection(t["kernel_ids"])]
         assert len(matches) == 1, f"expected one native task for {kernels}"
         return matches[0]
 
-    attention = task_id(134)
+    if separate_attention:
+        assert all(134 not in t["kernel_ids"] for t in tasks)
+    join = () if separate_attention else (task_id(134),)
     query, window = task_id(216), task_id(221)
-    for branch in ((task_id(17, 137), query, attention), (task_id(18), task_id(20), window, attention)):
+    for branch in ((task_id(17, 137), query, *join), (task_id(18), task_id(20), window, *join)):
         for source, consumer in zip(branch[:-1], branch[1:], strict=True):
             assert _path(explicit, source, {consumer}), f"missing explicit attention path {source} -> {consumer}"
 
 
-def assert_front_branch_independence(deps_path):
+def _independent(graph, branch, kv):
+    for source, targets in ((branch, kv), (kv, branch)):
+        for task_id in sorted(source):
+            path = _path(graph, task_id, targets)
+            assert path is None, f"QA/Q and KV have an unexpected ancestor path: {' -> '.join(path)}"
+
+
+def assert_front_branch_independence(deps_path, *, separate_attention=False):
     """Validate one Device's real depgen graph and return JSON-ready evidence.
 
     QA14 feeds Q17/137 through explicit task edges. QA/Q and the KV18 to K20
@@ -59,6 +68,12 @@ def assert_front_branch_independence(deps_path):
     Task IDs remain exact strings, independent of task order and numeric width.
     """
     document = json.loads(Path(deps_path).read_text())
+    _, _, evidence = _front_graph(document, separate_attention=separate_attention)
+    return evidence
+
+
+def _front_graph(document, *, separate_attention=False):
+    """Check every dependency, including implicit edges, before examining explicit producer paths."""
     assert document.get("runtime") == "host_build_graph", "expected an actual host_build_graph depgen capture"
     tasks = document["tasks"]
     identifiers = [_task_id(task["task_id"]) for task in tasks]
@@ -100,22 +115,157 @@ def assert_front_branch_independence(deps_path):
             if indegrees[successor] == 0:
                 pending.append(successor)
     assert visited == len(graph), "actual depgen task graph contains a cycle"
-    branch = roles["projection"] | roles["qa"] | roles["q"]
-    kv = roles["kv"] | roles["cache"]
-    for source, targets in ((branch, kv), (kv, branch)):
-        for task_id in sorted(source):
-            path = _path(graph, task_id, targets)
-            assert path is None, f"QA/Q and KV have an unexpected ancestor path: {' -> '.join(path)}"
+    _independent(graph, roles["projection"] | roles["qa"] | roles["q"], roles["kv"] | roles["cache"])
     qa_to_q = {}
     for q_id in sorted(roles["q"]):
         paths = [_path(explicit, qa_id, {q_id}) for qa_id in sorted(roles["qa"])]
         path = next((path for path in paths if path is not None), None)
         assert path is not None, f"Q task {q_id} has no explicit dependency path from an actual QA14 task"
         qa_to_q[q_id] = path
-    _assert_attention_inputs(tasks, explicit)
-    return {
-        "task_ids": sorted(graph),
-        "roles": {role: sorted(task_ids) for role, task_ids in roles.items()},
-        "explicit_edges": [{"pred": pred, "succ": succ} for pred, succ in sorted(explicit_edges)],
-        "qa_to_q_paths": qa_to_q,
+    _assert_attention_inputs(tasks, explicit, separate_attention=separate_attention)
+    return (
+        graph,
+        explicit,
+        {
+            "task_ids": sorted(graph),
+            "roles": {role: sorted(task_ids) for role, task_ids in roles.items()},
+            "explicit_edges": [{"pred": pred, "succ": succ} for pred, succ in sorted(explicit_edges)],
+            "qa_to_q_paths": qa_to_q,
+        },
+    )
+
+
+def assert_scan_attention_graph(document):
+    """Check one real Device graph using its own TaskIds."""
+    assert document["runtime"] == "host_build_graph"
+    tasks = document["tasks"]
+    assert len(tasks) == 2
+    by_kernel = {}
+    for task in tasks:
+        ids = [k for k in task["kernel_ids"] if k >= 0]
+        assert len(ids) == 1 and ids[0] not in by_kernel
+        kernel = ids[0]
+        assert kernel in (138, 134)
+        assert task["block_num"] == (30 if kernel == 138 else 20)
+        by_kernel[kernel] = _task_id(task["task_id"])
+    assert len(set(by_kernel.values())) == 2
+    edges = [(_task_id(e["pred"]), _task_id(e["succ"]), e.get("source")) for e in document["edges"]]
+    assert edges == [(by_kernel[138], by_kernel[134], "explicit")], edges
+    return by_kernel
+
+
+def _layer_plan(child, active):
+    """Submission order, Block counts and placement-independent direct predecessors."""
+    assert type(child) is int and 0 <= child < 4
+    assert type(active) is int and 0 < active <= 30
+    index = 132 if child == 0 else 61
+    plan = {
+        201: (20, ()),
+        229: (30, (201,)),
+        18: (10, (229,)),
+        20: (8, (18,)),
+        61: (20, (201, 229)),
     }
+    if child == 0:
+        plan[132] = (8, (61,))
+    # Eight K Blocks leave twelve of the twenty dense Cores at K61. Query and QB
+    # occupy sixteen of the twenty QR Cores. K216 also meets both KV cohorts.
+    plan.update(
+        {
+            131: (20, (201, 61, 132) if child == 0 else (201, 61)),
+            1: (20, (229, 131)),
+            14: (20, (1,)),
+            226: (20, (14,)),
+            17: (16, (226,)),
+            "qb": (16, (226, 17)),
+            216: (30, (18, 20, 131, 226, 17, "qb")),
+            221: (30, (20, 216)),
+            "post": (active, (131, "qb", 216, 221)),
+            # K138 reuses K221 directly on every Core not occupied by Post.
+            138: (30, (index, "post", 221) if active < 30 else (index, "post")),
+            134: (20, (216, 221, 138)),
+            26: (16, (134,)),
+            101: (20, (26,)),
+            234: (20, (101,)),
+            238: (30, (234,)),
+            244: (30, (238,)),
+        }
+    )
+    return plan
+
+
+def _layer_roles(actual, plan, explicit):
+    ids, projections = {}, []
+    for tid, task in actual.items():
+        kernels = [k for k in task["kernel_ids"] if k >= 0]
+        assert len(kernels) == 1, f"ambiguous layer kernel identity on task {tid}"
+        kernel = kernels[0]
+        if kernel == 130:
+            projections.append(tid)
+            continue
+        role = 17 if kernel == 137 else kernel
+        assert role not in ids and role in plan, f"unexpected layer kernel {kernel}"
+        ids[role] = tid
+    assert ids.keys() == plan.keys() - {"qb", "post"}, "missing layer kernel"
+    assert len(projections) == 2, "expected two distinct K130 tasks"
+    # Post can have exactly as many Blocks as QB. K216 publishes QB to Post.
+    qb = [tid for tid in projections if ids[216] in explicit[tid]]
+    post = [tid for tid in projections if tid in explicit[ids[216]]]
+    assert len(qb) == len(post) == 1 and qb != post, "QB and Post must be ordered across K216"
+    ids.update(qb=qb[0], post=post[0])
+    for role, tid in ids.items():
+        count = actual[tid]["block_num"]
+        assert type(count) is int and count == plan[role][0], f"wrong Block count for {role}: {count}"
+    return ids
+
+
+def _layer_dependencies(plan, orders):
+    if orders is not None:
+        assert orders.keys() == plan.keys(), "physical layer roles differ from the dispatch"
+    last = {}
+    required = set()
+    for role, (blocks, predecessors) in plan.items():
+        required.update((pred, role) for pred in predecessors)
+        if orders is None:
+            continue
+        row = orders[role]
+        assert len(row) == len(set(row)) == blocks and all(type(k) is int and 0 <= k < 30 for k in row), (
+            f"invalid physical Core row for {role}"
+        )
+        for core in row:
+            if core in last:
+                required.add((last[core], role))
+            last[core] = role
+    return required
+
+
+def assert_layer_graph(document, child, active, *, orders=None):
+    """Check one complete Device graph with the actual producer and Core reuse dependencies."""
+    graph, explicit, front = _front_graph(document)
+    assert len(front["explicit_edges"]) == sum(e.get("source") == "explicit" for e in document["edges"]), (
+        "duplicate explicit layer dependency"
+    )
+    actual = {_task_id(task["task_id"]): task for task in document["tasks"]}
+    plan = _layer_plan(child, active)
+    ids = _layer_roles(actual, plan, explicit)
+    dense = {ids[k] for k in (61, 132, 131, 226, "qb") if k in ids}
+    _independent(graph, dense, {ids[18], ids[20]})
+    pair = {ids[138], ids[134]}
+    scan = assert_scan_attention_graph(
+        dict(
+            runtime=document["runtime"],
+            tasks=[actual[i] for i in pair],
+            edges=[e for e in document["edges"] if {_task_id(e["pred"]), _task_id(e["succ"])} <= pair],
+        )
+    )
+    assert all(ids[k] == v for k, v in scan.items())
+    required = _layer_dependencies(plan, orders)
+    for first, last in sorted(required, key=str):
+        assert ids[last] in explicit[ids[first]], f"missing layer dependency {first} -> {last} (direct explicit edge)"
+    if orders is not None:
+        roles = {tid: role for role, tid in ids.items()}
+        for source, successors in graph.items():
+            for target in successors:
+                edge = roles[source], roles[target]
+                assert edge in required, f"unexpected layer dependency {edge[0]} -> {edge[1]}"
+    return ids

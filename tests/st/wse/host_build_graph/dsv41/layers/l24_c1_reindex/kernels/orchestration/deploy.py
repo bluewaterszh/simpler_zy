@@ -9,17 +9,23 @@
 
 """Original L24 Q/W, candidate reindex, sparse attention and output sequence."""
 
+from contextlib import nullcontext
+
 from simpler.worker import RunHandle
 
+from .....common import host_binding
+from .....common.candidate_pool import Selection, borrow_candidates
 from .....common.deployment import LI_GROUPS
 from .....common.deployment import require_die as require_native_die
 from .....common.indexer_qw import linked_inputs, make_qw_inputs, require_index_cache_basis, scan_inputs
-from .....common.sparse_attn.fetch import fetch_attention
-from .....operators.retrieval.kernels.orchestration.deploy import RetrievalMode, bind_scan, plan_scan
+from .....common.sparse_attn.fetch import plan_fetch
+from .....operators.retrieval import program as retrieval
+from .....operators.retrieval.kernels.orchestration.deploy import RetrievalMode, plan_scan, prepare
 from ....fixed_frames import reserve_c1
 from ....index_project import project, projection_inputs
 from ....l0_swa.kernels.orchestration.deploy import index_projection
 from ....l0_swa.program import create_binding, input_window, output_ffn
+from ....retirement import deployment
 
 CORES = 120
 MIB = 1024 * 1024
@@ -29,12 +35,13 @@ def require_die(worker, device_ids=(0, 1, 2, 3)):
     return require_native_die(worker, device_ids)
 
 
-def bind_indexed_attention(worker, inputs, *, device_ids, workspace_offset=0, global_offset=0):
+def bind_indexed_attention(worker, inputs, *, device_ids, workspace_offset=0, global_offset=0, front=None):
     """Check both SRAM layouts before uploading either stage's inputs."""
     plan = plan_scan(
         worker, inputs, mode=RetrievalMode.C1, device_ids=device_ids, workspace_offset=workspace_offset + 4 * MIB
     )
-    attention = fetch_attention(
+    # Check layout conflicts before retiring any previous binding on acquisition.
+    attention = plan_fetch(
         worker,
         inputs,
         plan.selection_fa,
@@ -43,8 +50,21 @@ def bind_indexed_attention(worker, inputs, *, device_ids, workspace_offset=0, gl
         global_offset=global_offset,
         extra_live=plan.live,
         extra_writes=plan.writes,
+        _replacing=True,
     )
-    scan = bind_scan(worker, plan, global_offset=attention.next_global_offset)
+    with host_binding.preparation(worker, None, front) as batch:
+        attention.validate()
+        scan = prepare(batch, plan, global_offset=attention.next_global_offset)
+    try:
+        attention.initialize()
+        attention.image.retain(worker, scan.cleanup)
+        if front is None:
+            attention.image.retire_with(batch, cleanup=scan.cleanup)
+            for image, _ in scan.images:
+                image.retire_with(batch)
+    except BaseException:
+        host_binding.rollback_batch(batch)
+        raise
     return scan, attention
 
 
@@ -105,76 +125,90 @@ def deploy(  # noqa: PLR0912
         task_traffic_peer_bytes=True,
         max_steps=inputs["options"].get("step_budget", 2_000_000_000),
     )
-    reserve_c1(binding, inputs, 24)
-    cache = input_window(binding, dict(inputs, compensated_wq_b=True))
-    operands = make_qw_inputs(
-        linked_inputs(index_projection(inputs), projection_inputs(cache, binding.completion), inputs["options"]), CORES
-    )
-    index = project(binding, operands)
-    opts = inputs["options"]
-    sparse = dict(
-        inputs["attention"],
-        cache_bindings={},
-        ratio=opts["index_ratio"],
-        start=opts["index_start"],
-        history=inputs["index"]["history"],
-        pool=incoming["pool"],
-        table=incoming["table"],
-    )
-    for token in range(8):
-        for half in range(2):
-            for lane in range(5):
-                owner = 30 * (token // 2) + 6 * lane + 3 * (token % 2) + half
-                sparse["cache_bindings"][token, half, lane] = dict(
-                    query=cache.outputs["query"][owner], window=cache.outputs["window"][owner], query_compact=True
-                )
-    sparse.update(scan_inputs(binding, index, built=binding.built["index_project"]))
-    if "index_cache" in incoming:
-        sparse.update(index_cache=incoming["index_cache"], cand_pool=incoming["cand_pool"])
-    else:
-        sparse["read_only_cache"] = incoming["read_only_cache"]
-        sparse["cand_pool"] = [row[:n] for row, n in zip(incoming["candidates"], incoming["lengths"], strict=True)]
-    for name in ("pool_binding", "pool_slots", "page_bindings", "page_count"):
-        if name in incoming:
-            sparse[name] = incoming[name]
-    scan, attention = bind_indexed_attention(
-        worker,
-        sparse,
-        device_ids=device_ids,
-        workspace_offset=binding.offset("attention", 40 * MIB),
-        global_offset=binding.next_global_offset,
-    )
-    scan_handles = built["reindex"].register(worker, scan)
-    handles = built["indexed_attention"].register(worker, attention)
-    config = binding.config_for("reindex")
-
-    def launch(orch, _args, _config):
-        selected = scan.launch(orch, scan_handles, config)
-        return attention.launch(orch, handles, config, dependencies=(selected,))
-
-    binding.complete(
-        worker.submit(launch),
-        registrations=(
-            handles["fetch"],
-            handles["attention"],
-            scan_handles["scan"],
-            *scan_handles["exchange"].values(),
-        ),
-    )
-    binding.stages["reindex"] = scan
-    binding.stages["indexed_attention"] = attention
-    binding.next_global_offset = scan.next_global_offset
-    output_ffn(
-        binding,
-        dict(
-            inputs,
+    with borrow_candidates(binding, incoming, inputs["options"]), deployment(binding):
+        reserve_c1(binding, inputs, 24)
+        cache = input_window(binding, dict(inputs, compensated_wq_b=True))
+        operands = make_qw_inputs(
+            linked_inputs(index_projection(inputs), projection_inputs(cache, binding.completion), inputs["options"]),
+            CORES,
+        )
+        index = project(binding, operands)
+        opts = inputs["options"]
+        sparse = dict(
+            inputs["attention"],
+            cache_bindings={},
+            ratio=opts["index_ratio"],
+            start=opts["index_start"],
+            history=inputs["index"]["history"],
+            pool=incoming["pool"],
+            table=incoming["table"],
+        )
+        for token in range(8):
+            for half in range(2):
+                for lane in range(5):
+                    owner = 30 * (token // 2) + 6 * lane + 3 * (token % 2) + half
+                    sparse["cache_bindings"][token, half, lane] = dict(
+                        query=cache.outputs["query"][owner], window=cache.outputs["window"][owner], query_compact=True
+                    )
+        sparse.update(scan_inputs(binding, index, built=binding.built["index_project"]))
+        if "index_cache" in incoming:
+            sparse.update(index_cache=incoming["index_cache"], cand_pool=incoming["cand_pool"])
+        else:
+            sparse["read_only_cache"] = incoming["read_only_cache"]
+            sparse["cand_pool"] = [row[:n] for row, n in zip(incoming["candidates"], incoming["lengths"], strict=True)]
+        for name in ("pool_binding", "pool_slots", "page_bindings", "page_count"):
+            if name in incoming:
+                sparse[name] = incoming[name]
+        scan, attention = bind_indexed_attention(
+            worker,
+            sparse,
             front=cache,
-            attention=attention.output_endpoints,
-        ),
-    )
-    binding.outputs["selected_positions"] = scan.outputs["selected_positions"]
-    binding.outputs["selected_records"] = tuple(scan.output_addresses["selected_positions"][g[0]] for g in LI_GROUPS)
-    binding.outputs["selection_fa"] = scan.outputs["selection_fa"]
-    binding.outputs["window"] = tuple(cache.outputs["window"][r] for r in sorted(cache.outputs["window"]))
-    binding.outputs["provenance"] = incoming.get("provenance", [])
-    return binding
+            device_ids=device_ids,
+            workspace_offset=binding.offset("attention", 40 * MIB),
+            global_offset=binding.next_global_offset,
+        )
+        binding.batch = scan.batch
+        scan_handle = worker.register(built["reindex"])
+        binding.calls.keep(scan_handle)
+        handles = built["indexed_attention"].register(worker, attention)
+        binding.calls.keep(handles["fetch"], handles["attention"])
+        config = binding.config_for("reindex")
+
+        published = Selection(binding, scan) if scan.candidate_publication is not None else None
+        writer = published.held.writer(scan.fixed_writes) if published is not None else nullcontext()
+        with writer as permit:
+            scan.validate(permit=permit)
+            attention.validate()
+
+            def launch(orch, _args, _config):
+                selected = retrieval.launch_into(orch, scan_handle, scan, config, permit=permit)
+                return attention.launch(orch, handles, config, dependencies=(selected,))
+
+            run = binding.complete(
+                scan.batch.launch(worker, launch),
+                registrations=(handles["fetch"], handles["attention"], scan_handle),
+            )
+            if published is not None:
+                published.scan_run = run
+        cache["cleanup"].callback(scan.cleanup.pop_all().close)
+        binding.stages["reindex"] = scan
+        binding.stages["indexed_attention"] = attention
+        binding.next_global_offset = scan.next_global_offset
+        output_ffn(
+            binding,
+            dict(
+                inputs,
+                front=cache,
+                attention=attention.output_endpoints,
+            ),
+        )
+        binding.outputs["selected_positions"] = scan.outputs["selected_positions"]
+        binding.outputs["selected_records"] = tuple(
+            scan.output_addresses["selected_positions"][g[0]] for g in LI_GROUPS
+        )
+        binding.outputs["selection_fa"] = scan.outputs["selection_fa"]
+        binding.outputs["window"] = tuple(cache.outputs["window"][r] for r in sorted(cache.outputs["window"]))
+        binding.outputs["provenance"] = incoming.get("provenance", [])
+        if published is not None:
+            published.seal()
+        return binding
