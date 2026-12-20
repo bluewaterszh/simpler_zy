@@ -231,7 +231,7 @@ def run_resident_case(case, work, *, platform="wsesim", chip_level=0, placement=
             )
             np.testing.assert_array_equal(observed, readbacks[batch])
         check_placement(deployment, members, _read, placement=placement, sources=sources)
-        check_launches(config, entry, deployment, runs=2)
+        check_launches(config, entry, deployment, runs=2, expected_rounds=3 * count + 1)
         sync = {"status": "not requested"}
         if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1":
             trace = generate_group_trace(work / "capture")

@@ -45,8 +45,9 @@ def test_c2_writeback_probe_targets_remapped_physical_owner(request, tmp_path, s
     assert first["replicas"] == [34, 5, 18, 26, 44, 65, 89, 110]
     writeback = first["writeback"]
     assert writeback["remote_replicas"] == [34, 44, 65, 89, 110]
-    # Other Devices here share the producer's domain. Both layouts read the
-    # original code/scale spans for every replica without a GM publication.
-    assert writeback["publication_copies"] == 0
-    assert writeback["planned_remote_bytes"] == 0
-    assert writeback["consumption_copies"] == 4 * len(first["replicas"]) * 4
+    # Each local writer multicasts its 68-byte source to both cache layouts.
+    assert writeback["record_tables"] == len(first["replicas"])
+    assert writeback["destination_segments"] == 4 * len(first["replicas"]) * 4
+    assert writeback["destination_bytes"] == 4 * len(first["replicas"]) * 136
+    assert writeback["probe_reads"] == 4 * len(first["replicas"])
+    assert writeback["probe_bytes"] == 16 * 68

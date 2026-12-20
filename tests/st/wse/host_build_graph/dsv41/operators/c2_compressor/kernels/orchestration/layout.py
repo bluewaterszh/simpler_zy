@@ -105,9 +105,10 @@ class Frame:
     def offset(self, name):
         return self.fields.get(name, (0, 0))[0]
 
-    def header(self, slots, gathers):
+    def header(self, slots, gathers, *, paired):
         r = self.role
-        flags = (self.offset("latent") // 64) << 16 | (self.offset("scratch") // 64) << 2 | gathers
+        destination = self.offset("latent") or self.offset("next_prefix")
+        flags = int(paired) << 31 | (destination // 64) << 16 | (self.offset("scratch") // 64) << 2 | gathers
         return struct.pack(
             "<16I", r.reducer, r.pool, r.state, r.latent, *(self.offset(f) for f in FIELDS), *slots, flags
         )

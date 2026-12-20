@@ -12,7 +12,6 @@
 from simpler.task_interface import DataType
 
 from ..common.deployment import require_die
-from ..operators.c1_compressor.kernels.orchestration import layout as compressor_layout
 from ..operators.ffn.kernels.orchestration.deploy import combine_frame_bytes
 from ..operators.weights.kernels.orchestration import layout as weights_layout
 
@@ -21,7 +20,6 @@ MIB = 1024**2
 STAGE_BYTES = {
     20: {
         "combine": combine_frame_bytes(),
-        "compressor": compressor_layout.ARENA,
         "q": 2 * 1024**2,
         "weights": weights_layout.ARENA,
         "k": 256 * 1024,
@@ -52,7 +50,6 @@ STAGE_BYTES = {
 
 
 C1_OFFSETS = dict(
-    compressor=32 * MIB,
     q=34 * MIB,
     weights=36 * MIB,
     k=38 * MIB,
@@ -85,7 +82,7 @@ def reserve_c1(binding, inputs, layer, **cache):
         for name, size in sizes.items():
             if (name in cache or name == "k") and (child or core >= 8):
                 continue
-            if name in ("compressor", "weights", "combine") and core >= 20:
+            if name in ("weights", "combine") and core >= 20:
                 continue
             if name == "attention" and layer != 24 and core % 3 == 2:
                 continue

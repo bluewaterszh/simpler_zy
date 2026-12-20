@@ -169,7 +169,7 @@ void compress(int64_t *args) {
     const unsigned rank = args[2];
     if (rank >= 80 || layout.state != (rank < 8 ? rank : Missing) || bool(layout.rotation) != bool(args[9]) ||
         (layout.pool != Missing && (layout.pool >= PooledRows || layout.latent >= 8)) ||
-        (layout.latent != Missing) != bool(args[8] || (layout.flags >> 16)))
+        (layout.latent != Missing) != bool(args[8] || ((layout.flags >> 16) & 0x7fff)))
         __builtin_trap();
     if (layout.reducer != Missing) {
         const auto &own = reinterpret_cast<const peer::Endpoint *>(base + layout.table)[rank];
@@ -179,9 +179,17 @@ void compress(int64_t *args) {
     }
     auto barrier = wse::init_group(args, args[4]);
     auto block = wse::init_block_group(args);
-    auto *prefix = args[8] ? reinterpret_cast<uint8_t *>(args[8]) : base + ((layout.flags >> 16) * 64);
+    auto *destination = base + (((layout.flags >> 16) & 0x7fff) * 64);
+    auto *prefix = args[8] ? reinterpret_cast<uint8_t *>(args[8]) : destination;
     auto *k = reinterpret_cast<float *>(base + Partial), *g = k + Rows * Channels;
     for (unsigned batch = 0; batch < batches; ++batch) {
+        if (batch && args[8]) {
+            const auto &next = *reinterpret_cast<const peer::Endpoint *>(destination);
+            if (next.device_id != unsigned(args[3]) || next.core_id != unsigned(get_core_id(args)) ||
+                next.extent != 512)
+                __builtin_trap();
+            prefix = exchange::range(next, 0, 512);
+        }
         auto *x = batch ? reinterpret_cast<uint8_t *>(args[7]) : data(*reinterpret_cast<const Tensor *>(args[1]));
         if (layout.flags & (1u << batch)) {
             const auto *table = reinterpret_cast<const peer::Endpoint *>(x);
@@ -216,10 +224,15 @@ void compress(int64_t *args) {
         }
         pipe_sync();
         barrier.sync();
-        if (final && layout.latent != Missing && pe != layout.pool) {
+        if ((final || args[8]) && layout.latent != Missing && pe != layout.pool) {
             const auto *table = reinterpret_cast<const peer::Endpoint *>(base + layout.latent_table);
             const auto index = pe - unsigned(pe > layout.pool);
             exchange::read_indexed_row(table[index], 0, 128, 1, prefix + pe * 128);
+        }
+        // All 80 Cores retire the first distributed K prefix before any normalization storage is reused.
+        if (!final && (layout.flags & 0x80000000u)) {
+            pipe_sync();
+            barrier.sync();
         }
     }
     pipe_sync();

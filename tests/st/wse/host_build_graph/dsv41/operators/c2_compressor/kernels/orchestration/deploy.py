@@ -14,55 +14,20 @@ from dataclasses import dataclass, field
 import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from simpler.worker import RunHandle
-from simpler.wse import SramBinding, SramOperand
+from simpler.wse import SramBinding
 
+from .....common import compressor_binding, peer_binding
 from .....common import fixed_global_regions as storage
-from .....common import host_binding, peer_binding
 from .....common.c1_cache import cache_slots, main_updates
-from .....common.deployment import allocate_frames, pack_core_list, place_blocks, require_die
+from .....common.deployment import pack_core_list, require_die
 from .....common.exchange.native import upload
 from .....common.host_binding import encode_bf16, resident_dependencies
 from .....common.tensor_transfer import Endpoint
-from ....hc_qa.kernels.orchestration.norm import NormPublication
 from . import layout as L
 
 BLOCKS = 20
 SCALARS = 23
 DIRECT_SCALARS = SCALARS + 1 + BLOCKS
-
-
-def _activation(source, worker, batch):
-    if isinstance(source, tuple) and source and isinstance(source[0], SramOperand):
-        if batch is None or len(source) != 80:
-            raise ValueError("pending norm must belong to this SRAM batch")
-        for v in source:
-            if (
-                v.address is None
-                or not v.contiguous
-                or tuple(v.tensor.shapes) != (8, 64)
-                or v.tensor.dtype != DataType.BFLOAT16.value
-            ):
-                raise ValueError("requires eighty native BF16 [8,64] shards")
-            batch.retain(v)
-        return tuple((Endpoint(v.address, 1024, v.child, v.core, v.device), 128) for v in source)
-    if isinstance(source, dict):
-        publication = source.get("publication")
-        if not isinstance(publication, NormPublication):
-            raise ValueError("resident C2 requires an actual HC norm publication")
-        return publication.inputs(worker, source)
-    if np.asarray(source).shape != (8, 5120):
-        raise ValueError("activation requires [8,5120]")
-    return ()
-
-
-def _positions(members, rows):
-    if len(members) != 80 or len(set(members)) != 80 or any(type(i) is not int or not 0 <= i < 120 for i in members):
-        raise ValueError("requires eighty distinct source logical owners")
-    sites = place_blocks(((owner % 4, owner // 4) for owner in members), rows)
-    ranks = tuple(tuple(i for i, (c, _) in enumerate(sites) if c == child) for child in range(4))
-    if any(len(row) != BLOCKS for row in ranks):
-        raise ValueError("source placement requires twenty participants per Device")
-    return sites, ranks
 
 
 def _plan_role(role, site, rank, activations, *, odd, main, targets):
@@ -83,6 +48,8 @@ def _plan_role(role, site, rank, activations, *, odd, main, targets):
         f.reserve("latent_table", 40 * (4 - int(pool)))
         if not targets:
             f.reserve("latent", 1024)
+        elif len(activations) == 2:
+            f.reserve("next_prefix", 40)
     gathers = 0
     for n, parts in enumerate(activations):
         if parts:
@@ -97,31 +64,6 @@ def _plan_role(role, site, rank, activations, *, odd, main, targets):
         elif gathers & (1 << n):
             f.reserve(f"source{n}", 8 * 40)
     return f, gathers
-
-
-def _frames(worker, memories, devices, sites, ranks, plans, batch, offset, activations):
-    rows = tuple(tuple(sites[r][1] for r in row) for row in ranks)
-    if batch is not None:
-        sizes = tuple(tuple(plans[r][0].size for r in row) for row in ranks)
-        allocated, _ = allocate_frames(batch, memories, rows, sizes)
-    else:
-        if type(offset) is not int or offset < 0 or offset % 64:
-            raise ValueError("compressor arena offset must be nonnegative and 64-byte aligned")
-        allocated = tuple(
-            tuple(memories[c].get_base_addr(coreid=k) + offset for k in row) for c, row in enumerate(rows)
-        )
-    frames = [None] * 80
-    for c, row in enumerate(ranks):
-        for r, address in zip(row, allocated[c], strict=True):
-            frames[r] = Endpoint(address, plans[r][0].size, c, sites[r][1], devices[c])
-    host_binding.validate(
-        memories,
-        devices,
-        live=[(f"batch_{b}.hidden_{r}", e) for b, act in enumerate(activations) for r, (e, _) in enumerate(act)],
-        writes=[(f"arena_{r}", e) for r, e in enumerate(frames)],
-    )
-    storage.preflight(worker, (storage.region("compressor arena", e.address, e.nbytes) for e in frames), disjoint=True)
-    return tuple(frames)
 
 
 def _residency(worker, devices, owners, endpoints, *, latent, completion):
@@ -338,6 +280,16 @@ class Binding:
         )
 
 
+def _bind_prefixes(task, binding, operands, child, targets):
+    if binding.options["batches"] == 2:
+        for r in binding.ranks[child]:
+            task.add_tensor(operands[1, r], TensorArgType.INPUT)
+    if not child:
+        for target in targets[:8]:
+            task.add_tensor(target.tensor, TensorArgType.INOUT)
+        task.add_tensor(binding.cache["pool"]["home_tensors"][0], TensorArgType.INOUT)
+
+
 def _arguments(binding, operands, targets, group):
     tasks = []
     indirect = []
@@ -359,10 +311,8 @@ def _arguments(binding, operands, targets, group):
             )
             task.add_tensor(frame.slice(0, end).tensor(), TensorArgType.INOUT)
             task.add_tensor(operands[0, r], TensorArgType.INPUT)
-        if targets and not child:
-            for target in targets:
-                task.add_tensor(target.tensor, TensorArgType.INOUT)
-            task.add_tensor(binding.cache["pool"]["home_tensors"][0], TensorArgType.INOUT)
+        if targets:
+            _bind_prefixes(task, binding, operands, child, targets)
         packed = [0, 0, masks[-1] << 16]
         for i, r in enumerate(ranks):
             packed[i // 9] |= r << (7 * (i % 9))
@@ -412,7 +362,7 @@ def _bind_rank(binding, inputs, sources, rotation, slots, r, plan, gathers, writ
             write(fields[r, "rotation"], rotation[role.pool :: 4].tobytes())
             for b, pos in enumerate(slots[role.pool :: 4]):
                 selected[b] = int(pos)
-    write(fields[r, "header"], plan.header(selected, gathers))
+    write(fields[r, "header"], plan.header(selected, gathers, paired=binding.batch is not None and len(sources) == 2))
     if role.routes:
         write(fields[r, "routes"], role.routes)
     for name in ("wk", "wg"):
@@ -430,7 +380,9 @@ def _bind_rank(binding, inputs, sources, rotation, slots, r, plan, gathers, writ
                 operands[n, r] = dst.tensor()
                 continue
         operands[n, r] = (
-            source[r].tensor if binding.batch is not None else e.tensor(shapes=(8, 64), dtype=DataType.BFLOAT16)
+            source[r].tensor
+            if binding.batch is not None and parts
+            else e.tensor(shapes=(8, 64), dtype=DataType.BFLOAT16)
         )
     return operands
 
@@ -476,6 +428,14 @@ def _populate(binding, plans, inputs, sources, targets, rotation, slots):
         if targets and role.latent != L.MISSING:
             v = targets[role.latent]
             fields[role.latent, "latent"] = Endpoint(v.address, v.nbytes, v.child, v.core, v.device)
+            if "next_prefix" in plan.fields:
+                second = targets[8 + role.latent]
+                fields[role.latent, "following"] = Endpoint(
+                    second.address, second.nbytes, second.child, second.core, second.device
+                )
+                peer_binding.prepare_sram_peers(
+                    batch, name="C2 second K prefix", sources=(second,), targets=(view(fields[r, "next_prefix"]),)
+                )
         for name in ("kg", "next_carry", "rotated", "normalized", "scratch", "latent"):
             if name not in plan.fields:
                 continue
@@ -507,25 +467,14 @@ def _validate_projection(inputs, sources, devices, batch, targets):
         raise ValueError("C2 projection requires ratio=2")
     if type(start) is not int or not 0 <= start <= 131072 - 8 * len(sources):
         raise ValueError("invalid C2 cache range")
-    if (batch is None) != (not targets) or (targets and (len(targets) != 8 or len(sources) != 1)):
-        raise ValueError("expected one batch with eight K input receivers")
-    for r, v in enumerate(targets):
-        if (
-            (v.child, v.core, v.device, v.nbytes) != (0, r, devices[0], 512)
-            or v.address is None
-            or not v.contiguous
-            or tuple(v.tensor.shapes) != (4, 64)
-            or v.tensor.dtype != DataType.BFLOAT16.value
-        ):
-            raise ValueError("invalid K64 destination")
-        batch.retain(v)
-    if batch is not None and not (
-        isinstance(sources[0], tuple)
-        and sources[0]
-        and isinstance(sources[0][0], SramOperand)
-        and inputs.get("main_cache") is not None
-    ):
-        raise ValueError("L2 C2 requires the pending HC shards and main cache")
+    if (batch is None) != (not targets):
+        raise ValueError("composed C2 requires the actual eight K input receivers per batch")
+    if targets:
+        sites = compressor_binding.prefixes(batch, targets, devices, 4, len(sources))
+        if sites != tuple((0, r) for r in range(8)):
+            raise ValueError("C2 K64 prefixes must use child zero Cores 0 through 7")
+        if inputs.get("main_cache") is None or any(isinstance(source, dict) for source in sources):
+            raise ValueError("C2 requires a main cache and Host or same-graph HC activations")
     if np.asarray(inputs["gamma"]).shape != (512,) or (start & 1 and np.asarray(inputs["state"]).shape != (2, 512)):
         raise ValueError("C2 projection requires gamma[512] and carry[2,512]")
     for name in ("wk", "wg"):
@@ -551,11 +500,11 @@ def prepare(
     worker = batch.worker if batch is not None else worker
     devices = tuple(device_ids)
     members = tuple(range(80)) if members is None else tuple(members)
-    sites, ranks = _positions(members, placement)
+    sites, ranks = compressor_binding.positions(members, placement)
     sources = [inputs["norm"] if "norm" in inputs else inputs["x"]]
     if "following" in inputs:
         sources.append(inputs["following"])
-    bindings = tuple(_activation(source, worker, batch) for source in sources)
+    bindings = tuple(compressor_binding.activation(source, worker, batch) for source in sources)
     dependencies = resident_dependencies(
         {
             str(i): dict(endpoints=bindings[i], completion=src.get("completion"))
@@ -585,12 +534,16 @@ def prepare(
             raise ValueError("main_rotation shape")
         pool_updates = main_updates(worker, cache, devices, start // 2, rows, batch=batch)
         slots = cache_slots(cache["table"], pool["shape"][0], start // 2, rows)
-    roles = L.roles(sites, targets, odd=start & 1, batches=len(sources))
+    roles = L.roles(sites, targets[:8], odd=start & 1, batches=len(sources))
     plans = [
         _plan_role(role, sites[i], i, bindings, odd=start & 1, main=cache is not None, targets=targets)
         for i, role in enumerate(roles)
     ]
-    frames = _frames(worker, memories, devices, sites, ranks, plans, batch, arena_offset, bindings)
+    if targets and any(gathers for _, gathers in plans):
+        raise ValueError("composed C2 requires each pending HC activation on its physical projection Core")
+    frames = compressor_binding.frames(
+        worker, memories, devices, sites, ranks, [p.size for p, _ in plans], batch, arena_offset, bindings
+    )
     uploads = peer_binding.Uploads(worker, memories, devices) if batch is None else None
     if uploads is not None:
         for publication in publications:

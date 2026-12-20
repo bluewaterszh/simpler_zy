@@ -7,172 +7,105 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Keep the compressor's uploaded inputs and indirect MainCache write set together."""
+"""Ordered K64 projection sites, producer bindings and disjoint per-role allocations."""
 
-import struct
-from contextlib import ExitStack
+import numpy as np
+from simpler.task_interface import DataType
+from simpler.wse import SramOperand
 
-from simpler.worker import RunReclamationUnconfirmed
-
+from ..operators.hc_qa.kernels.orchestration.norm import NormPublication
 from . import fixed_global_regions as storage
-from .c1_cache import main_updates
+from . import host_binding
+from .deployment import allocate_frames, place_blocks
+from .tensor_transfer import Endpoint
 
 
-def _operands(addresses, transport, peers, auxiliary):
-    return tuple((a.identity, a.base) for a in addresses), tuple(transport), peers, tuple(auxiliary)
+def activation(source, worker, batch):
+    if isinstance(source, tuple) and source and isinstance(source[0], SramOperand):
+        if batch is None or len(source) != 80:
+            raise ValueError("pending norm must belong to this SRAM batch")
+        for v in source:
+            if (
+                v.address is None
+                or not v.contiguous
+                or tuple(v.tensor.shapes) != (8, 64)
+                or v.tensor.dtype != DataType.BFLOAT16.value
+            ):
+                raise ValueError("requires eighty native BF16 [8,64] shards")
+            batch.retain(v)
+        return tuple((Endpoint(v.address, 1024, v.child, v.core, v.device), 128) for v in source)
+    if isinstance(source, dict):
+        publication = source.get("publication")
+        if not isinstance(publication, NormPublication):
+            raise ValueError("resident activation requires an actual HC norm publication")
+        return publication.inputs(worker, source)
+    if np.asarray(source).shape != (8, 5120):
+        raise ValueError("activation requires [8,5120]")
+    return ()
 
 
-def _options(plan):
-    return (
-        tuple(plan.device_ids),
-        tuple(plan.placement),
-        tuple(tuple(ranks) for ranks in plan.ranks),
-        plan.options["start"],
-        plan.options["main"],
-        plan.options["collect"],
-        tuple(plan.options["owners"]),
-        len(plan.options["batches"]),
-        len(plan.metadata["batch_bindings"]),
-        plan.pool_updates,
+def positions(members, rows):
+    if len(members) != 80 or len(set(members)) != 80 or any(type(i) is not int or not 0 <= i < 120 for i in members):
+        raise ValueError("requires eighty distinct source logical owners")
+    sites = place_blocks(((owner % 4, owner // 4) for owner in members), rows)
+    ranks = tuple(tuple(i for i, (c, _) in enumerate(sites) if c == child) for child in range(4))
+    if any(len(row) != 20 for row in ranks):
+        raise ValueError("source placement requires twenty participants per Device")
+    return sites, ranks
+
+
+def frames(worker, memories, devices, sites, ranks, sizes, batch, offset, activations):
+    for memory, device in zip(memories, devices, strict=True):
+        local = memory.get_base_addr(coreid=0)
+        declared = memory.get_base_addr(coreid=0, deviceid=device)
+        if local.identity != declared.identity or local.base != declared.base:
+            raise ValueError("compressor physical Device differs from its Worker child")
+    rows = tuple(tuple(sites[r][1] for r in row) for row in ranks)
+    if batch is not None:
+        requests = tuple(tuple(sizes[r] for r in row) for row in ranks)
+        allocated, _ = allocate_frames(batch, memories, rows, requests)
+    else:
+        if type(offset) is not int or offset < 0 or offset % 64:
+            raise ValueError("compressor arena offset must be nonnegative and 64-byte aligned")
+        allocated = tuple(
+            tuple(memories[c].get_base_addr(coreid=k) + offset for k in row) for c, row in enumerate(rows)
+        )
+    frames = [None] * 80
+    for c, row in enumerate(ranks):
+        for r, address in zip(row, allocated[c], strict=True):
+            frames[r] = Endpoint(address, sizes[r], c, sites[r][1], devices[c])
+    host_binding.validate(
+        memories,
+        devices,
+        live=[(f"batch_{b}.hidden_{r}", e) for b, act in enumerate(activations) for r, (e, _) in enumerate(act)],
+        writes=[(f"arena_{r}", e) for r, e in enumerate(frames)],
     )
+    storage.preflight(worker, (storage.region("compressor arena", e.address, e.nbytes) for e in frames), disjoint=True)
+    return tuple(frames)
 
 
-def _device_writes(addresses, layout, options, ratio):
-    for rank, address in enumerate(addresses):
-        yield storage.region("C1 partial", address + layout.PARTIAL, 16384)
-        if options["collect"]:
-            yield storage.region("C1 gathered queries", address + layout.Q_GATHER, 17408)
-            yield storage.region("C1 latent", address + layout.LATENT, 8192)
-        if rank < 8 // ratio and options["main"]:
-            yield storage.region("normalized", address + layout.NORMALIZED, 1024)
-            yield storage.region("rotated", address + layout.ROTATED, 128)
-
-
-class CompressorInputs:
-    """Validate the same fixed image before submission and hold it until retirement."""
-
-    def __init__(self, plan, cache, images, layout, ratio, *, permit=None):
-        self.worker = plan.worker
-        self.cache = cache
-        self.options = _options(plan)
-        self.permit = permit
-        self.ratio = ratio
-        self.uploads = plan.binding.uploads
-        self.revision = 0
-        self.transfers = tuple(plan.metadata["batch_transfers"])
-        for transfer in self.transfers:
-            if transfer is not None:
-                self.uploads.borrow(r.endpoint for r in transfer.region_binding.regions)
-        batches = plan.metadata.get("batch_storage", ((plan.addresses, plan.transport, plan.binding, plan.auxiliary),))
-        self.operands = tuple(_operands(*batch) for batch in batches)
-        self.writes = tuple(tuple(_device_writes(b[0], layout, plan.options, ratio)) for b in batches)
-        if cache is not None:
-            self.image = cache["pool"]["generation"]
-            self.revision = self.image.revision
-            self._verify_descriptors(plan, images, layout)
-            storage.preflight(self.worker, plan.pool_updates, permit=permit, update=(self.image, self.revision))
-            if permit is not None:
-                permit.expect(plan.pool_updates)
-        # Include all later batch tables and resident transfers before any copy.
-        with ExitStack() as protected:
-            if cache is not None:
-                self.image.retain(self.worker, protected)
-            storage.preflight(
-                self.worker,
-                (storage.region("compressor arena", a, layout.ARENA) for b in batches for a in b[0]),
-                disjoint=True,
-            )
-            self.uploads.initialize()
-
-    def _verify_descriptors(self, plan, images, layout):
-        # These are the exact immutable PAGES and MAIN bytes passed to upload.
-        start = plan.options["start"] // self.ratio
-        readers = 8 // self.ratio
-        pool = self.cache["pool"]
-        pages = self.cache["table"].tobytes()
-        for i, update in enumerate(plan.pool_updates):
-            rank = i % readers
-            image = images[rank]
-            pointer, rows = struct.unpack("<QQ", image[layout.MAIN])
-            child = plan.options["owners"][rank] % 4
-            owner = next(o for o in pool["owners"] if o % 4 == child)
-            if pointer != pool["addresses"][owner].base:
-                raise ValueError("compressor embedded MAIN differs from its selected home")
-            table = image[layout.PAGES]
-            if rows != pool["shape"][0] or pages != table:
-                raise ValueError("compressor embedded PAGES or MAIN shape changed")
-            page = struct.unpack_from("<I", table, 4 * ((start + i) // 128))[0]
-            slot = page * 128 + (start + i) % 128
-            if slot >= rows or pointer + slot * 320 not in update.starts or update.size != 320:
-                raise ValueError("compressor embedded MAIN destination differs from the approved row")
-
-    def validate(self, plan, batch):
-        self.uploads.verify()
-        current = _operands(plan.addresses, plan.transport, plan.binding, plan.auxiliary)
-        batches = plan.metadata.get("batch_storage", ((plan.addresses, plan.transport, plan.binding, plan.auxiliary),))
+def prefixes(batch, targets, devices, rows, batches):
+    """One writable K prefix per ordered column shard and batch."""
+    if batch is None or len(targets) != 8 * batches:
+        raise ValueError("one K projection needs eight ordered prefixes per batch")
+    seen = set()
+    sites = []
+    for v in targets:
         if (
-            self.worker is not plan.worker
-            or self.options != _options(plan)
-            or tuple(_operands(*entry) for entry in batches) != self.operands
-            or tuple(plan.metadata["batch_transfers"]) != self.transfers
-            or current != self.operands[batch if plan.options["collect"] else 0]
-            or any(t is not b["transfer"] for t, b in zip(self.transfers, plan.metadata["batch_bindings"], strict=True))
+            not isinstance(v, SramOperand)
+            or v.child != 0
+            or v.device != devices[0]
+            or v.address is None
+            or not v.contiguous
+            or tuple(v.tensor.shapes) != (rows, 64)
+            or v.tensor.dtype != DataType.BFLOAT16.value
+            or v.nbytes != 128 * rows
+            or v.base in seen
         ):
-            raise ValueError("compressor changed its prepared operands")
-        for transfer in self.transfers:
-            if transfer is not None:
-                transfer.validate()
-        if self.cache is not None:
-            self.image.require(self.worker, self.revision)
-            rows = (8 // self.ratio) * len(self.transfers)
-            expected = main_updates(self.worker, self.cache, plan.device_ids, plan.options["start"] // self.ratio, rows)
-            if expected != plan.pool_updates or self.cache["pool"]["generation"] is not self.image:
-                raise ValueError("compressor pool publication changed after preparation")
-            storage.preflight(self.worker, expected, permit=self.permit, update=(self.image, self.revision))
-            if self.permit is not None:
-                self.permit.expect(expected)
-        storage.preflight(self.worker, self.writes[batch if plan.options["collect"] else 0])
-
-    def submit(self, plan, batch, graph, calls, *, local=None):
-        self.validate(plan, batch)
-        image = self.image if self.cache is not None else None
-        revision, permit = self.revision, self.permit
-        with ExitStack() as pending:
-            self.uploads.image.retain(self.worker, pending)
-            if local is not None:
-                local.retain(self.worker, pending)
-            storage.begin_writes(self.worker, self.writes[batch if plan.options["collect"] else 0])
-            issued = ()
-            if image is not None:
-                issued = storage.begin_writes(self.worker, plan.pool_updates, permit=permit, update=(image, revision))
-            held = pending.pop_all()
-
-        def launch(orch, args, config):
-            graph(orch, args, config)
-            storage.written(permit, issued)
-
-        retired = False
-
-        def completed(error):
-            nonlocal retired
-            if retired:
-                raise ValueError("compressor completion already retired")
-            retired = True
-            if isinstance(error, RunReclamationUnconfirmed):
-                storage.quarantine(self.worker)
-                return
-            try:
-                if image is not None:
-                    image.complete(self.worker, revision=revision, error=error)
-                    self.revision = image.revision
-            finally:
-                held.close()
-
-        if calls is not None:
-            return calls.submit(launch, callback=completed)
-        try:
-            return self.worker.submit(launch, completion_callback=completed)
-        except BaseException:
-            if not retired:
-                storage.quarantine(self.worker)
-            raise
+            raise ValueError("invalid or repeated K64 destination")
+        seen.add(v.base)
+        sites.append((v.child, v.core))
+        batch.retain(v)
+    if len(set(sites[:8])) != 8 or any(site != sites[i % 8] for i, site in enumerate(sites)):
+        raise ValueError("K prefixes must have eight distinct, stable physical owners")
+    return tuple(sites[:8])

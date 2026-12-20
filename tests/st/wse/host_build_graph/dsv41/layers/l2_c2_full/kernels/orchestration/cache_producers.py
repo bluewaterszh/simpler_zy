@@ -48,58 +48,6 @@ def _norm(batch, front, devices):
     return tuple(result)
 
 
-def _claim_cache(batch, main, index):
-    for cache, fields in ((main, ("pages",)), (index, (*c1_cache.INDEX_LAYOUTS, "split_pages", "combined_pages"))):
-        image = storage.Image(batch.worker, _regions(cache, fields), batch=batch)
-        for name in fields:
-            f = cache[name]
-            f["image"] = replace(f["image"], generation=image)
-        if "pool" in cache:
-            cache["pool"]["generation"] = image
-
-
-def _regions(cache, fields):
-    return tuple(
-        storage.region(name, e.address, e.nbytes) for name in fields for e in cache[name]["endpoints"].values()
-    )
-
-
-def _segments(plan, targets=()):
-    """Partition each initial image into immutable bytes and the exact first writes of the projection."""
-    cuts = {}
-    for row in targets:
-        for e in row:
-            cuts.setdefault((e.child, e.core), []).append((e.address.base, e.nbytes))
-    for address, data, view in plan.copies:
-        end = address.base + len(data)
-        cursor = 0
-        for first, size in sorted(cuts.get((view.child, view.core), ())):
-            if not address.base <= first < end:
-                continue
-            pos = first - address.base
-            if pos < cursor or pos + size > len(data):
-                raise ValueError("K writeback targets overlap or exceed an initial index field")
-            if pos > cursor:
-                yield address + cursor, data[cursor:pos], view
-            cursor = pos + size
-        if cursor < len(data):
-            yield address + cursor, data[cursor:], view
-
-
-def _declare(batch, stack, owner, parts, extra=()):
-    regions = tuple(storage.region("initial cache bytes", addr, len(data)) for addr, data, _ in parts)
-    permit = stack.enter_context(owner.writer((*regions, *extra)))
-    storage.preflight(batch.worker, regions, permit=permit, disjoint=True)
-    issued = storage.begin_writes(batch.worker, regions, permit=permit)
-    for addr, data, v in parts:
-        if v.base == addr.base and v.nbytes == len(data):
-            target = v
-        else:
-            target = batch.view(addr.tensor((len(data),), DataType.UINT8), child=v.child, core=v.core, address=addr)
-        batch.write(target, data)
-    return permit, issued
-
-
 def _abort(stack, error, worker):
     try:
         stack.__exit__(type(error), error, error.__traceback__)
@@ -230,7 +178,7 @@ def prepare(batch, inputs, *, device_ids, front, projection, sources, cache_offs
         owner_placement={i: (0, i) for i in range(8)},
         batch=batch,
     )
-    _claim_cache(batch, main.result, index.result)
+    c1_cache.claim_cache(batch, main.result, index.result)
     projection_k = sparse.get("index_projection", (wk, gamma, angles))
     kin = key.index_key_arguments(
         projection_k,
@@ -265,8 +213,10 @@ def prepare(batch, inputs, *, device_ids, front, projection, sources, cache_offs
     payload = np.ascontiguousarray(sparse["pool"]).tobytes()
     planned = ExitStack()
     try:
-        mp = _declare(batch, planned, sources.main, tuple(_segments(main)), (main.pool[0],))
-        ip = _declare(batch, planned, sources.index, tuple(_segments(index, k.targets)))
+        mp = c1_cache.declare_static(
+            batch, planned, sources.main, tuple(c1_cache.initial_segments(main)), (main.pool[0],)
+        )
+        ip = c1_cache.declare_static(batch, planned, sources.index, tuple(c1_cache.initial_segments(index, k.targets)))
         for row in k.targets:
             for e in row:
                 batch.runtime_write(batch.view(e.tensor(), child=e.child, core=e.core, address=e.address))

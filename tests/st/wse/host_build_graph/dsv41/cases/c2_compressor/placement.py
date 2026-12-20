@@ -23,7 +23,7 @@ from simpler_setup.tools.wse.memory_capture import dispatch_files
 from tests.st.wse.host_build_graph.dsv41.cases.common.placement import check_endpoint
 
 
-def _table(worker, target, sources, read):
+def check_table(worker, target, sources, read):
     raw = read(worker, target.address, target.nbytes)
     record = struct.Struct("<QQQIIII")
     assert target.nbytes == record.size * len(sources)
@@ -105,7 +105,7 @@ def check_placement(binding, members, read, *, placement=None, sources=()):
                 reductions.add(header[0])
                 directory = binding.fields[r, "table"]
                 assert frame.address + header[4] == directory.address
-                _table(worker, directory, partials, read)
+                check_table(worker, directory, partials, read)
             else:
                 assert not header[4] and (r, "table") not in binding.fields
             if r < 8:
@@ -116,7 +116,7 @@ def check_placement(binding, members, read, *, placement=None, sources=()):
                 latent = [
                     binding.fields[b, "normalized"].slice(128 * (r - int(r > b)), 128) for b in range(4) if b != r
                 ]
-                _table(worker, binding.fields[r, "latent_table"], latent, read)
+                check_table(worker, binding.fields[r, "latent_table"], latent, read)
             for n, source in enumerate(sources):
                 e = source["shards"][r]["endpoint"]
                 assert binding.source_bindings[n][r][0] is e
@@ -126,7 +126,7 @@ def check_placement(binding, members, read, *, placement=None, sources=()):
                     expected = e.address.base
                 else:
                     check_endpoint(worker, table, devices, child, core)
-                    _table(worker, table, [e.slice(128 * j, 128) for j in range(8)], read)
+                    check_table(worker, table, [e.slice(128 * j, 128) for j in range(8)], read)
                     expected = table.address.base
                 value = args.tensor(2 * i + 1)
                 pointer = (
@@ -137,7 +137,7 @@ def check_placement(binding, members, read, *, placement=None, sources=()):
     assert sum(mask.bit_count() for mask in binding.writer_masks) == (4 if binding.cache is not None else 0)
 
 
-def check_launches(config, entry, binding, *, runs):
+def check_launches(config, entry, binding, *, runs, expected_rounds):
     sync = os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1"
     if not sync and config.enable_chip_swimlane != 2:
         return
@@ -170,7 +170,7 @@ def check_launches(config, entry, binding, *, runs):
                     assert endpoint(item) == expected[rank]
                     assert item["group_index"] == devices.index(item["device_id"])
             epochs[sample["run_id"]] += 1
-        assert len(epochs) == runs and set(epochs.values()) == {3 * binding.options["batches"] + 1}
+        assert len(epochs) == runs and set(epochs.values()) == {expected_rounds}
     if config.enable_chip_swimlane == 2:
         for folder in folders:
             records = json.loads((folder / "chip_swimlane_records.json").read_bytes())

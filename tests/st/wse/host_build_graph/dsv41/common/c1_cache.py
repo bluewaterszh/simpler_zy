@@ -449,6 +449,60 @@ def plan_index_cache(
     return IndexInitialization(worker, batch, tuple(copies), result)
 
 
+def claim_cache(batch, main, index):
+    """Expose pending cache views only within the planning transaction."""
+    for cache, fields in ((main, ("pages",)), (index, (*INDEX_LAYOUTS, "split_pages", "combined_pages"))):
+        image = storage.Image(batch.worker, _regions(cache, fields), batch=batch)
+        for name in fields:
+            f = cache[name]
+            f["image"] = replace(f["image"], generation=image)
+        if "pool" in cache:
+            cache["pool"]["generation"] = image
+
+
+def _regions(cache, fields):
+    return tuple(
+        storage.region(name, e.address, e.nbytes) for name in fields for e in cache[name]["endpoints"].values()
+    )
+
+
+def initial_segments(plan, targets=()):
+    """Partition each initial image into immutable bytes and the exact first writes of the projection."""
+    cuts = {}
+    for row in targets:
+        for e in row:
+            cuts.setdefault((e.child, e.core), []).append((e.address.base, e.nbytes))
+    for address, data, view in plan.copies:
+        end = address.base + len(data)
+        cursor = 0
+        for first, size in sorted(cuts.get((view.child, view.core), ())):
+            if not address.base <= first < end:
+                continue
+            pos = first - address.base
+            if pos < cursor or pos + size > len(data):
+                raise ValueError("K writeback targets overlap or exceed an initial index field")
+            if pos > cursor:
+                yield address + cursor, data[cursor:pos], view
+            cursor = pos + size
+        if cursor < len(data):
+            yield address + cursor, data[cursor:], view
+
+
+def declare_static(batch, stack, owner, parts, extra=()):
+    """Register exactly the immutable intervals under one ordered writer permit."""
+    regions = tuple(storage.region("initial cache bytes", addr, len(data)) for addr, data, _ in parts)
+    permit = stack.enter_context(owner.writer((*regions, *extra)))
+    storage.preflight(batch.worker, regions, permit=permit, disjoint=True)
+    issued = storage.begin_writes(batch.worker, regions, permit=permit)
+    for addr, data, v in parts:
+        if v.base == addr.base and v.nbytes == len(data):
+            target = v
+        else:
+            target = batch.view(addr.tensor((len(data),), DataType.UINT8), child=v.child, core=v.core, address=addr)
+        batch.write(target, data)
+    return permit, issued
+
+
 def cache_outputs(main, index, *, page_tables=True):
     outputs = {name: index[name] for name in INDEX_LAYOUTS}
     outputs["compressed_pool"] = main["pool"]

@@ -40,5 +40,8 @@ Each image covers the eight live 512-byte outputs of one field.
 The unused half of each standalone latent allocation is outside the published data.
 A replay issues fresh images, even when the contents are identical.
 An application write to any live byte invalidates that image.
-The cache writeback caller supplies its eight logical owner labels in rank order
-when obtaining the latent from the producer. Each label keeps the original physical endpoint.
+For a composed writeback, the four valid rows go directly to the K receiver on child 0.
+The two-batch path preserves distinct prefix allocations and one local forty-byte descriptor
+per second prefix. The first set of normalized rows drains before a second pooling pass
+reuses the private seven-shard storage. This adds one Group round to the composed double batch.
+Independent calls retain their single final latent and the 1024-byte backing contract.

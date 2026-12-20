@@ -29,8 +29,9 @@ inline void submit(const ChipTaskArgs &args) {
     const unsigned child = args.scalar<unsigned>(0), group = args.scalar<unsigned>(1);
     const unsigned start = args.scalar<unsigned>(2), batches = args.scalar<unsigned>(3);
     const unsigned device = rt_wse_device_id();
+    const unsigned prefix_begin = Blocks * (1 + batches);
     if (child >= 4 || group >= 8 || args.scalar<unsigned>(4 + child) != device || !batches || batches > 2 ||
-        (!indirect && (batches != 1 || args.tensor_count() != (child ? 40 : 49))))
+        (!indirect && unsigned(args.tensor_count()) != prefix_begin + (child ? 0 : 9)))
         throw std::invalid_argument("invalid C2 physical placement");
     std::vector<wse::GroupMember> members;
     for (unsigned c = 0; c < 4; ++c) {
@@ -94,14 +95,21 @@ inline void submit(const ChipTaskArgs &args) {
             if (bool(following) != (batches == 2))
                 throw std::invalid_argument("C2 following input must match the batch count");
             if (writers & (1u << i)) home = args.scalar<uint64_t>(Scalars);
-        } else if (child == 0 && core < 8) {
-            const auto &target = args.tensor(40 + core).ref();
+        } else if (batches == 2) {
+            const auto &second = args.tensor(2 * Blocks + i).ref();
+            if (second.dtype != DataType::BFLOAT16 || second.ndims != 2 || second.shapes[0] != 8 ||
+                second.shapes[1] != 64 || !second.is_contiguous)
+                throw std::invalid_argument("invalid C2 following activation");
+            following = second.buffer.addr + second.start_offset * sizeof(uint16_t);
+        }
+        if (!indirect && child == 0 && core < 8) {
+            const auto &target = args.tensor(prefix_begin + core).ref();
             if (target.dtype != DataType::BFLOAT16 || target.ndims != 2 || target.shapes[0] != 4 ||
                 target.shapes[1] != 64)
                 throw std::invalid_argument("invalid C2 K prefix");
             prefix = target.buffer.addr + target.start_offset * sizeof(uint16_t);
             if (writers & (1u << i)) {
-                const auto &pool = args.tensor(48).ref();
+                const auto &pool = args.tensor(prefix_begin + 8).ref();
                 if (pool.dtype != DataType::UINT8 || pool.ndims != 2 || pool.shapes[1] != 320)
                     throw std::invalid_argument("invalid C2 main cache tensor");
                 home = pool.buffer.addr + pool.start_offset;
