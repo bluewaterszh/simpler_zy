@@ -105,6 +105,9 @@ def plan_layout(options, placements):
     start = options["index_start"]
     if options["index_ratio"] != 2 or type(start) is not int or not 0 <= start <= 131072 - 8:
         raise ValueError("L2 cache production requires a legal C2 batch")
+    for name in ("q", "scan", "attention"):
+        if name in placements and placements[name] is None:
+            raise ValueError(f"{name} requires explicit placement rows")
     q = core_lists(placements["q"], 30) if "q" in placements else None
     scan = core_lists(placements["scan"], 30) if "scan" in placements else None
     receivers = attention.placement_rows(placement=placements.get("attention"))

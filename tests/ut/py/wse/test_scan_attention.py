@@ -38,9 +38,18 @@ from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import (
     written,
 )
 from tests.st.wse.host_build_graph.dsv41.common.peer_binding import Uploads, initialize_all
+from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full.kernels.orchestration.deploy import plan_layout
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration import layout
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.cache import PoolUpload
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.paged import _assign, _window
+
+
+@pytest.mark.parametrize("stage", ["q", "scan", "attention"])
+def test_explicit_stage_requires_rows(stage):
+    options = {"index_ratio": 2, "index_start": 1}
+    assert not plan_layout(options, {}).remapped
+    with pytest.raises(ValueError, match=f"{stage} requires explicit placement rows"):
+        plan_layout(options, {stage: None})
 
 
 @pytest.fixture
