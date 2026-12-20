@@ -102,8 +102,12 @@ inline void bind_paged(
 ) {
     using namespace sparse_attn_layout;
     constexpr auto input = TensorArgType::INPUT;
+    if (first_tensor + PagedTensors != static_cast<unsigned>(root.tensor_count()) ||
+        first_scalar + PagedScalars != static_cast<unsigned>(root.scalar_count()))
+        throw std::invalid_argument("invalid paged attention argument count");
     const uint64_t roles = root.scalar<uint64_t>(first_scalar + BoundScalars);
-    if (roles >> 40 || root.scalar<uint64_t>(first_scalar + 1) != 2)
+    const bool reuse = roles & REUSE, dynamic = roles & DYNAMIC_COUNTS;
+    if (roles >> 42 || (dynamic && !reuse) || root.scalar<uint64_t>(first_scalar + 1) != 2)
         throw std::invalid_argument("invalid paged attention roles or Group");
     for (unsigned local = 0; local < 20; ++local) {
         const unsigned slot = local * FIELDS, work = first_tensor + local * PAGED_FIELDS;
@@ -113,24 +117,31 @@ inline void bind_paged(
         if (output >= 5 || (active && !lane)) throw std::invalid_argument("invalid attention lane");
         const bool primary = active && ((roles >> (32 + 4 * token + lane - 1)) & 1) == half;
         const auto end = lane == output ? WORKSPACE_BYTES : GATHERED_O;
-        const auto extra = end + SINK_BYTES + MASK_BYTES;
+        const bool variable = active && dynamic;
+        const auto extra = end + SINK_BYTES + (variable ? 0 : MASK_BYTES);
         const auto size = root.tensor(work).ref().nbytes();
         const auto base = extra + (lane ? (primary ? PAIR_BYTES : 0) : 512);
-        if (size < base || size > base + (lane ? 0 : 512) || (size - base) % 4)
+        if (reuse && active) {
+            const auto prefix = base + (variable ? 4 : 0);
+            if (size <= prefix || size > prefix + 128 * 320 || (size - prefix) % 320)
+                throw std::invalid_argument("invalid selected record extent");
+        } else if (size < base || size > base + (lane ? 0 : 512) || (size - base) % 4) {
             throw std::invalid_argument("paged attention workspace differs from its role");
-        const auto unique = static_cast<uint32_t>((size - base) / 4);
+        }
+        const auto unique = lane ? 0u : static_cast<uint32_t>((size - base) / 4);
         bound.tensor_ref(slot, root, work, TensorArgType::INOUT);
         bound.tensor_ref(slot + 1, root, work + 1, input);
         bound.tensor(slot + 2, root, work, end, DataType::FLOAT32, {32}, {1}, input);
         bound.tensor(slot + 3, root, work, unique ? base : 0, DataType::INT32, {unique ? unique : 1u}, {1}, input);
         bound.tensor_ref(slot + 4, root, work + 2, input);
         bound.tensor_ref(slot + 5, root, first_tensor + PagedTensors - 1, input);
-        bound.tensor(slot + 6, root, work, 0, DataType::INT32, {1}, {1}, input);
+        bound.tensor(slot + 6, root, variable && !primary ? work + 2 : work, 0, DataType::INT32, {1}, {1}, input);
         bound.tensor(slot + 7, root, work, lane ? 0 : extra, DataType::INT32, {lane ? 1u : 128u}, {1}, input);
         bound.tensor(
             slot + 8, root, work, primary ? extra : 0, DataType::UINT8, {primary ? PAIR_BYTES : 1u}, {1}, input
         );
-        bound.tensor(slot + 9, root, work, 0, DataType::UINT32, {1}, {1}, input);
+        const auto count = variable ? size - 4 : (reuse && lane ? 40 : 0);
+        bound.tensor(slot + 9, root, work, count, DataType::UINT32, {1}, {1}, input);
         bound.tensor_ref(slot + 10, root, work + 3, input);
     }
     for (unsigned i = 0; i < PagedScalars; ++i)
@@ -141,5 +152,14 @@ inline void bind_paged(
 inline orchestration::Tasks
 deploy(orchestration::Composition &graph, const ChipTaskArgs &storage, const orchestration::Tasks &dependencies = {}) {
     return graph.call(storage, deploy_bound, dependencies);
+}
+
+inline orchestration::Tasks deploy_paged(
+    orchestration::Composition &graph, const ChipTaskArgs &args, unsigned first_tensor, unsigned first_scalar,
+    const orchestration::Tasks &dependencies = {}
+) {
+    orchestration::NativeArguments storage(20 * sparse_attn_layout::FIELDS);
+    bind_paged(storage, args, first_tensor, first_scalar);
+    return deploy(graph, storage.value, dependencies);
 }
 }  // namespace dsv41::sparse_attn

@@ -24,6 +24,8 @@ constexpr unsigned PAGED_FIELDS = 4;
 constexpr unsigned SINK_BYTES = 128;
 constexpr unsigned MASK_BYTES = 512;
 constexpr unsigned PAIR_BYTES = 80;
+constexpr uint64_t REUSE = 1ull << 40;
+constexpr uint64_t DYNAMIC_COUNTS = 1ull << 41;
 // Reuse the two device-local Scan IDs after their last consumer has drained.
 constexpr unsigned PAIR_GROUP = 0;
 static_assert(ALL_STATS == 65600 && PARTIAL_O == 66240 && KV_BLOCK == 197312);

@@ -22,6 +22,12 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
     check_retrieval_registration,
     verify_full_scan,
 )
+from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.reuse_audit import (
+    check_candidate_segments,
+    check_scan_args,
+    invoke,
+    measure_initialization,
+)
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache, bind_main_cache
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import RetrievalMode
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import build_program, launch, prepare
@@ -105,9 +111,10 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
                 global_offset = 0x100000000
                 with pytest.raises(ValueError, match="page table"):
                     prepare(worker, dict(bound_inputs, start=131064), mode=RetrievalMode.C2, device_ids=devices)
-            deployment = prepare(
-                worker, bound_inputs, mode=RetrievalMode.C2, device_ids=devices, global_offset=global_offset
-            )
+            with measure_initialization(tmp_path / "preparation", pool=not bound_cache):
+                deployment = prepare(
+                    worker, bound_inputs, mode=RetrievalMode.C2, device_ids=devices, global_offset=global_offset
+                )
             assert "selection_fa" not in deployment.outputs
             assert not deployment.fixed_writes
             assert ("candidate_blocks" in deployment.outputs) == (inputs["ratio"] == 1)
@@ -119,8 +126,14 @@ def _run_whole_operator(case, tmp_path, st_platform, st_device_ids, native_profi
                 config.enable_chip_swimlane = chip_level
                 config.output_prefix = str(tmp_path / f"run_{generation}")
 
-                launch(worker, handle, deployment, config).wait(timeout=2400)
+                args = invoke(
+                    worker, lambda: launch(worker, handle, deployment, config), config, devices, (138,), timeout=2400
+                )
+                for child, task in enumerate(args):
+                    check_scan_args(deployment, child, task)
                 evidence.append(verify_full_scan(worker, deployment))
+                if inputs["ratio"] == 1:
+                    check_candidate_segments(worker, deployment, require_moved=case == "ratio_one_history_16401")
                 if case == "fixed_batch":
                     pool = deployment.outputs["compressed_pool"]
                     check_cache_readers(

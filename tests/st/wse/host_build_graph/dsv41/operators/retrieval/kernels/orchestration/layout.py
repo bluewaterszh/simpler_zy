@@ -29,6 +29,8 @@ LOCAL_CACHE = 128
 PREPADDED = 256
 OBSERVE = 512
 CANDIDATES = 1024
+FA_REPLICA = 2048
+POOL_REPLICA = 4096
 SCRATCH_BYTES = {128: 31232, 1024: 40448, 8192: 112128, 16384: 194048}
 
 
@@ -116,6 +118,28 @@ def lane_count(n, lane):
     return min(128, max(0, n - 128 * (lane - 1)))
 
 
+def host_cache_sites(inputs, placement):
+    """Place eight K/S replicas at the largest co-consumed ranges across the whole die."""
+    rescan = inputs.get("cand_pool") is not None
+    observed = inputs.get("observe_scores", False)
+    loads = []
+    for token in range(8):
+        visible = (inputs["start"] + token + 1) // inputs["ratio"]
+        parts = partition(visible, rescan=rescan)
+        sites = [placement[token, stripe] for stripe in range(STRIPES)]
+        if not (rescan or observed):
+            # At equal K traffic the largest summary belongs on the selection root.
+            winner = max(
+                range(STRIPES),
+                key=lambda s: parts[s].take + ((parts[s].end - parts[s].first) if inputs["ratio"] == 1 else 0),
+            )
+            sites[0], sites[winner] = sites[winner], sites[0]
+        for stripe, part in enumerate(parts):
+            count = _rescan_limits(visible, stripe)[0] if rescan else part.rows
+            loads.append((align(count, 8) if observed else count, sites[stripe]))
+    return tuple(site for _, site in sorted(loads, key=lambda pair: -pair[0])[:8])
+
+
 def _assign(slots, counts, local, merge, stripe):
     """Put the largest remaining position ranges at the local cache replicas."""
     available = set(slots) - {merge}
@@ -136,6 +160,22 @@ def _assign(slots, counts, local, merge, stripe):
             places[s] = target
             available.remove(target)
     return tuple(places[s] for s in range(STRIPES))
+
+
+def full_sites(slots, fragments, cache_sites):
+    """Keep the physical output root while assigning both position and candidate summaries."""
+    counts = tuple(f.rows for f in fragments)
+    root = slots[0]
+    choices = []
+    for stripe in range(STRIPES):
+        sites = _assign(slots, counts, cache_sites, root, stripe)
+        cost = sum(
+            68 * f.rows * (site not in cache_sites) + 6 * (f.take + f.end - f.first) * (site != root)
+            for site, f in zip(sites, fragments, strict=True)
+        )
+        moved = sum(a != b for a, b in zip(sites, slots, strict=True))
+        choices.append((cost, moved, sites))
+    return min(choices)[2]
 
 
 def choose_sites(slots, fragments, cache_sites, *, pinned, receivers=None, fixed_receivers=False):

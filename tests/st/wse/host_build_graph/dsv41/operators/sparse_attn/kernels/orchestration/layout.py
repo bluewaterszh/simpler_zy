@@ -19,6 +19,8 @@ WORKSPACE_BYTES = OUTPUT + 32 * 512 * 2
 SINK_BYTES = 128
 MASK_BYTES = 512
 PAIR_BYTES = 80
+REUSE = 1 << 40
+DYNAMIC_COUNTS = 1 << 41
 PAGED_FIELDS = ("workspace", "query", "window", "pages")
 FIELDS = (
     "workspace",

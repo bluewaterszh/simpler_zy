@@ -18,10 +18,16 @@ from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common import host_binding
 from ...common.deployment import CORE_LIST_WORDS
+from ...common.exchange.native import upload
 from ...common.orchestration.native_arguments import NativeBindings
 from .kernels.orchestration import deploy as deployment
+from .kernels.orchestration.layout import FIELDS, PAGED_FIELDS
 
 HERE = Path(__file__).parent
+BOUND_SCALARS = 6 + 4 * CORE_LIST_WORDS
+PAGED_SCALARS = BOUND_SCALARS + 1
+CORE_FIELDS = [D.INOUT] + [D.IN] * (len(FIELDS) - 1)
+PAGED_SIGNATURE = ([D.INOUT] + [D.IN] * (len(PAGED_FIELDS) - 1)) * 20 + [D.IN]
 
 
 def children(platform="wsesim", *, build_dir, pto_isa_root=None):
@@ -34,49 +40,78 @@ def children(platform="wsesim", *, build_dir, pto_isa_root=None):
         extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         build_dir=str(build_dir),
     )
-    return [(134, CoreCallable.build(signature=[D.INOUT] + [D.IN] * 10 + [D.SCALAR] * 7, binary=incore))]
+    return [(134, CoreCallable.build(signature=CORE_FIELDS + [D.SCALAR] * 7, binary=incore))]
 
 
-def build_program(work_dir, *, pto_isa_root=None):
+def _build(work_dir, pto_isa_root, name, signature):
     compiled = children(build_dir=work_dir, pto_isa_root=pto_isa_root)
     orch = KernelCompiler("wsesim").compile_orchestration(
         "host_build_graph", str(HERE / "kernels/orchestration/orchestration.cpp"), build_dir=str(work_dir)
     )
     return ChipCallable.build(
-        signature=([D.INOUT] + [D.IN] * 10) * 20 + [D.SCALAR] * (6 + 4 * CORE_LIST_WORDS),
-        func_name="bound_attention",
-        config_name="bound_attention_config",
+        signature=signature,
+        func_name=name,
+        config_name=f"{name}_config",
         binary=orch,
         children=compiled,
     )
 
 
+def build_program(work_dir, *, pto_isa_root=None):
+    return _build(work_dir, pto_isa_root, "bound_attention", CORE_FIELDS * 20 + [D.SCALAR] * BOUND_SCALARS)
+
+
+def build_reuse(work_dir, *, pto_isa_root=None):
+    return _build(work_dir, pto_isa_root, "paged_attention", PAGED_SIGNATURE + [D.SCALAR] * PAGED_SCALARS)
+
+
+def publish_pool(binding):
+    """Complete one deferred Host upload or adopt the producer's initialized pool."""
+    source = binding["source"]
+    if source.published:
+        raise ValueError("the attention pool has already been published")
+    if source.upload is not None:
+        source.upload.publish(source.worker, upload)
+        source.upload = None
+        source.generation.retire_with(source.batch)
+    if source.producer is not None:
+        current = source.producer["generation"]
+        if source.generation is not current and source.generation.staged is not source.batch:
+            raise ValueError("attention pool was replaced before launch")
+        source.generation = current
+        source.revision = current.revision
+    source.published = True
+    binding.validate()
+
+
 def prepare(worker, inputs, *, device_ids=deployment.DEVICE_IDS, group_id=2, placement=None, batch=None):
-    if isinstance(inputs, deployment.FetchedRows):
-        return deployment.prepare(
-            None, inputs, device_ids=tuple(device_ids), group_id=group_id, placement=placement, worker=worker
-        )
     values = {name: value.data if hasattr(value, "axes") else value for name, value in inputs.items()}
     values.setdefault("query", values.get("q"))
     values.setdefault("visible", values.get("slots", values.get("window_slots")))
-    if not isinstance(values["query"], dict):
+    if "front" not in values and not isinstance(values["query"], dict):
         values["query"] = encode_query(values["query"])
     with host_binding.preparation(worker, batch) as active:
         binding = deployment.prepare(
             active, values, device_ids=tuple(device_ids), group_id=group_id, placement=placement
         )
-        binding["bindings"] = NativeBindings(worker, device_ids).add("storage", binding["tasks"])
-        return binding
-
-
-def launch_into(orch, handle, binding, config, *, dependencies=()):
-    calls = [host_binding.invocation_args(task, dependencies) for task in binding.task_args_by_device]
-    return orch.submit_next_level_group(handle, calls, config, workers=list(range(4)))
+        if "source" not in binding:
+            binding["bindings"] = NativeBindings(worker, device_ids).add("storage", binding["tasks"])
+    if batch is None and "source" in binding:
+        try:
+            publish_pool(binding)
+        except BaseException:
+            host_binding.rollback_batch(active)
+            raise
+    return binding
 
 
 def launch(worker, handle, binding, config):
+    if "source" in binding:
+        binding.validate()
+
     def root(orch, _args, _config):
-        launch_into(orch, handle, binding, config)
+        calls = [host_binding.invocation_args(task, ()) for task in binding.task_args_by_device]
+        return orch.submit_next_level_group(handle, calls, config, workers=list(range(4)))
 
     return binding["batch"].launch(worker, root)
 
@@ -101,19 +136,3 @@ def encode_query(values):
     else:
         words = np.frombuffer(host_binding.encode_bf16(query), dtype="<u2")
     return words.reshape(8, 64, 512)
-
-
-def validate_fetch_inputs(inputs):
-    """Validate Fetch inputs and return encoded Host Q or None for resident bindings."""
-    visible = np.asarray(inputs["visible"])
-    if visible.shape != (8, 128) or visible.dtype.kind not in "iu" or np.any(visible < -1) or np.any(visible >= 256):
-        raise ValueError("invalid visible positions for the 256-record window")
-    sink = np.asarray(inputs["sink"])
-    if sink.size != 64 or sink.dtype.kind != "f":
-        raise ValueError("Fetch requires a sink value for each of 64 heads")
-    if inputs.get("cache_bindings") is not None:
-        return None
-    window = np.asarray(inputs["window"])
-    if window.dtype != np.uint8 or window.size != 256 * 544:
-        raise ValueError("Fetch requires 256 window records of 544 bytes")
-    return encode_query(inputs["q"])

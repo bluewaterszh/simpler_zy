@@ -23,13 +23,17 @@ _BYTES = 4 * CAND_POOL
 class Publication:
     """The candidate header copies and their originating cache share one lifetime."""
 
-    def __init__(self, binding, pool, roots, main, index, start):
+    def __init__(self, binding, scan, main, index, start):
         self.binding = binding
         self.devices = binding.device_ids
         self.start = start
-        self.scan_run = binding.calls.completed[-1]
-        self.roots = tuple(roots[group[0]] for group in query_groups(3))
-        self.targets = tuple(pool[rank] for rank in range(120))
+        self.scan = scan
+        self.before = binding.calls.completed
+        self.completed = None
+        self.roots = tuple(scan.output_addresses["candidate_blocks"][g[0]] for g in query_groups(3))
+        self.targets = tuple(scan.outputs["cand_pool"][rank] for rank in range(120))
+        self.check_plan(scan)
+        self.index = index
         self.images = {
             name: index[name]["image"] for name in ("split_k", "split_s", "split_pages", "combined_k", "combined_pages")
         }
@@ -40,30 +44,17 @@ class Publication:
         self.selection = None
         self.pool = main["pool"]
         self.generation = self.pool["generation"]
-        self.revision = self.generation.revision
+        self.revision = self.generation.revision + 1
         self.shape = tuple(self.pool["shape"])
         self.offset = self.pool["global_offset"]
         self.index_generation = self.images["split_k"].generation
-        self.index_revision = self.index_generation.revision
-        binding.calls.resources.callback(self.release, binding)
+        self.index_revision = self.index_generation.revision + 1
         self.table = main["table"].tobytes()
-        self.homes = tuple(main["pool"]["home_tensors"])
-        worker = binding.worker
-        # Only the current producer and its terminal audit own the original roots.
-        blocks = storage.Reservation(
-            worker, (storage.region("C1 candidate root", ep.address, ep.nbytes) for ep in self.roots)
-        )
-        binding.calls.resources.callback(blocks.close)
-        memories = [worker.device_memory(worker_id=i) for i in range(4)]
-        gm = main["pool"]
-        regions = [storage.global_region("C1 pool", memories, self.devices, gm["global_offset"], gm["nbytes"])]
-        for replica in (*[index[name] for name in self.images], main["pages"]):
-            regions.extend(storage.region("C1 cache", ep.address, ep.nbytes) for ep in replica["endpoints"].values())
-        self.destinations = tuple(storage.region("C1 candidate", e.address, e.nbytes) for e in self.targets)
-        self.held = storage.Reservation(worker, (*regions, *self.destinations), publications=1)
+        self.homes = tuple(self.pool["home_tensors"])
+        self.held = storage.Reservation(binding.worker, scan.fixed_writes, publications=1)
         self.stack.callback(self.held.close)
-        self.copy_run = None
-        self.completed = None
+        binding.calls.resources.callback(self.release, binding)
+        binding.candidate_publication = self
 
     def release(self, owner):
         """Release a retired owner, or abandon an unconsumed handoff after a confirmed failure."""
@@ -90,7 +81,7 @@ class Publication:
         self.reader = None
 
     def initialize_pages(self, table, endpoints, upload):
-        """Publish the ordered L20 table to all Fetch lanes under one reservation."""
+        """Publish the ordered L20 table to all attention lanes under one reservation."""
         worker = self.binding.worker
         self.held.require_published(worker)
         payload = table.tobytes()
@@ -141,46 +132,55 @@ class Publication:
                 raise ValueError("C1 external page bindings differ from their successful publication")
             self.page_owner.require_published(worker)
 
-    def check_plan(self, plan, roots):
-        regions = {item.member: item for item in plan.region_binding.regions}
-        actual = {rank: (reference, destination, spans) for rank, reference, destination, spans in plan.receivers}
-        if plan.kernel_id != 120 or plan.members != 120 or len(actual) != 120 or len(regions) != 8:
+    def check_plan(self, scan):
+        """Match each physical receiver to its own token's root and the registered output spans."""
+        pool = scan.outputs.get("cand_pool", {})
+        roots = scan.output_addresses["candidate_blocks"]
+        groups = query_groups(3)
+        if (
+            scan is not self.scan
+            or scan.batch is not self.binding.batch
+            or scan.device_ids != self.devices
+            or set(pool) != set(range(120))
+            or set(roots) != {g[0] for g in groups}
+        ):
             raise ValueError("C1 publication requires the eight roots and all 120 receivers")
-        for group, original in zip(query_groups(3), self.roots, strict=True):
-            rank = group[0]
-            root = roots[rank]
-            region = regions[rank]
-            window = self.binding.worker.device_memory(worker_id=root.child).get_base_addr(coreid=root.core)
-            if (
-                root is not original
-                or region.endpoint is not original
-                or region.offset != root.address.base - window.base
-                or root.nbytes != _BYTES
-            ):
+        for token, group in enumerate(groups):
+            root = roots[group[0]]
+            if root is not self.roots[token] or root is not pool[group[0]]:
                 raise ValueError("C1 candidate root differs from the completed selection")
+            frames = {scan.frames[token, s].site: scan.frames[token, s] for s in range(len(group))}
             for owner in group:
-                reference, destination, segments = actual[owner]
+                destination = pool[owner]
+                site = destination.child, destination.core
+                frame = frames.get(site)
                 if (
                     destination is not self.targets[owner]
-                    or reference is not destination
                     or destination.nbytes != _BYTES
-                    or segments != ((rank, region.offset, 0, _BYTES),)
+                    or destination.device_id != self.devices[destination.child]
+                    or frame is None
+                    or frame.root != (root.child, root.core)
+                    or frame.slots["block"][1] != (40 if destination is root else 80)
                 ):
                     raise ValueError("C1 candidate copy differs from the ordered root")
+        expected = tuple(scan.outputs["selection_fa"].values()) + tuple(pool.values())
+        if [(r.starts, r.size) for r in scan.fixed_writes] != [((ep.address.base,), ep.nbytes) for ep in expected]:
+            raise ValueError("C1 candidate publication lost a fixed destination")
 
-    def seal(self, plan):
-        binding = self.binding
-        completed = binding.calls.completed
-        if (
-            binding.stages["gen_cand_pool"] is not plan
-            or self.copy_run is None
-            or not any(
-                x is self.scan_run and y is self.copy_run for x, y in zip(completed, completed[1:], strict=False)
-            )
-            or completed[-1] is not binding.completion
-        ):
-            raise ValueError("C1 candidate publication needs its successful native invocations")
-        self.held.require_published(binding.worker)
+    def seal(self):
+        self.check_plan(self.scan)
+        completed = _completed(self.binding, self.before, self.scan)
+        if self.completed is not None:
+            raise ValueError("C1 candidate publication already sealed")
+        worker = self.binding.worker
+        self.held.require_published(worker)
+        self.generation.require(worker, self.revision)
+        self.index_generation.require(worker, self.index_revision)
+        for name, image in self.images.items():
+            if self.index[name]["image"] is not image or image.generation is not self.index_generation:
+                raise ValueError("C1 candidate producer changed its cache generation")
+            words = self.index[name.replace("_pages", "_table")] if name.endswith("_pages") else None
+            image.verify(worker, self.devices, self.index[name], words=words)
         self.completed = completed
         self.held.record = weakref.ref(self)
 
@@ -204,6 +204,7 @@ class Publication:
             or any(pool[i] is not ep for i, ep in enumerate(self.targets))
         ):
             raise ValueError("C1 candidate replicas do not share the successful ordered publication")
+        self.check_plan(self.scan)
         self.verify_pages(worker, inputs)
         self.index_generation.require(worker, self.index_revision)
         for name, image in self.images.items():
@@ -212,6 +213,21 @@ class Publication:
                 raise ValueError("C1 candidate cache image differs from the producer")
             table = index[name.replace("_pages", "_table")] if name.endswith("_pages") else None
             image.verify(worker, devices, index[name], words=table)
+
+
+def _completed(binding, before, scan):
+    completed = binding.calls.completed
+    if (
+        len(completed) <= len(before)
+        or completed[: len(before)] != before
+        or tuple(binding.runs) != completed
+        or binding.completion is not completed[-1]
+        or not any(stage is scan for stage in binding.stages.values())
+        or scan.batch is not binding.batch
+        or scan.signature != scan._signature()
+    ):
+        raise ValueError("C1 publication requires the actual completed Scan invocation")
+    return completed
 
 
 def require_candidates(worker, devices, inputs):
@@ -240,11 +256,11 @@ def _check_lane(ep, key, devices, size):
         devices[child],
         size,
     ):
-        raise ValueError("C1 fixed output differs from the actual Fetch receiver")
+        raise ValueError("C1 fixed output differs from the actual attention receiver")
 
 
 class Selection:
-    """L24's actual successful rescan and its 80 local Fetch headers."""
+    """L24's actual successful rescan and its 80 local attention headers."""
 
     def __init__(self, binding, scan):
         self.binding = binding
@@ -261,15 +277,15 @@ class Selection:
             raise ValueError("C1 selection changed its ordered destination list")
         self.held = storage.Reservation(binding.worker, regions, publications=1)
         self.stack.callback(self.held.close)
-        self.scan_run = None
+        self.scan = scan
+        self.before = binding.calls.completed
         self.completed = None
 
     def seal(self):
         self.held.require_published(self.binding.worker)
-        completed = self.binding.calls.completed
-        if not any(self.scan_run is run for run in completed[:-1]) or completed[-1] is not self.binding.completion:
-            raise ValueError("C1 selection requires the successful rescan and completed layer")
-        self.completed = completed
+        if self.completed is not None or self.source.selection is not None:
+            raise ValueError("C1 selection already sealed")
+        self.completed = _completed(self.binding, self.before, self.scan)
         self.held.record = weakref.ref(self)
         self.source.stack.callback(self.stack.pop_all().close)
         self.source.selection = self

@@ -18,7 +18,6 @@ from simpler.task_interface import DataType
 from .....common import fixed_global_regions as storage
 from .....common.c1_cache import bind_index_cache, bind_main_cache, cache_outputs
 from .....common.tensor_transfer import Endpoint
-from .....common.topology import CORES_PER_DEVICE
 
 
 def _validate_pages(inputs, split, combined, blocks):
@@ -89,7 +88,7 @@ def _resident_pool_end(worker, main, pages, memories, device_ids, *, c1):
     return end
 
 
-def plan_cache(worker, inputs, memories, device_ids, physical, workspace_offset, history_blocks, *, batch=None):
+def plan_cache(worker, inputs, memories, device_ids, sites, workspace_offset, history_blocks, *, batch=None):
     """Use full history bounds for addressing even when only candidate blocks are scored."""
     rescan = inputs.get("cand_pool") is not None
     live, cache_writes = [], []
@@ -126,8 +125,7 @@ def plan_cache(worker, inputs, memories, device_ids, physical, workspace_offset,
                 ("split_pages", 0x3001000, np.asarray(sp).size * 4),
                 ("combined_pages", 0x3002000, np.asarray(cp).size * 4),
             ]
-        for owner in range(8):
-            child, core = divmod(physical[owner], CORES_PER_DEVICE)
+        for owner, (child, core) in enumerate(sites):
             for name, offset, size in fields:
                 endpoint = Endpoint(
                     memories[child].get_base_addr(coreid=core) + workspace_offset + offset,
@@ -195,9 +193,7 @@ class PoolUpload:
         self.cleanup.close()
 
 
-def _reserve_pool(batch, main, data):
-    image = main["pool"]["generation"]
-    address = main["pool"]["addresses"][0]
+def reserve_pool(batch, image, address, data):
     payload = np.ascontiguousarray(data).tobytes()
     if address.base not in image.deferred.starts or len(payload) != image.deferred.size:
         raise ValueError("invalid deferred main pool upload")
@@ -255,7 +251,7 @@ def bind_cache(batch, plan, global_offset):
             owner_placement=sites,
             batch=batch,
         )
-        upload = _reserve_pool(batch, main, data["pool"])
+        upload = reserve_pool(batch, main["pool"]["generation"], main["pool"]["addresses"][0], data["pool"])
         pages = bind_index_cache(
             worker,
             *inputs["history"][:2],

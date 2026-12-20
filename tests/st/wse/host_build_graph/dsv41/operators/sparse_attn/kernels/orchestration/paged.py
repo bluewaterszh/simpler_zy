@@ -18,6 +18,7 @@ from .....common import fixed_global_regions as storage
 from .....common.c1_cache import cache_slots
 from .....common.deployment import FA_GROUPS, allocate_frames
 from .....common.peer_binding import prepare_sram_peers
+from .deploy import compact_rows
 from .layout import GATHERED_O, MASK_BYTES, PAIR_BYTES, PARTIAL_O, SINK_BYTES, WORKSPACE_BYTES
 
 
@@ -30,6 +31,7 @@ class PagedFields:
     bindings: dict
     roles: tuple
     pool: tuple
+    source: object = None
 
 
 def _assign(token, selection, count, page_sites, row, *, fixed):
@@ -91,10 +93,7 @@ def _sources(batch, front, devices, name, shape, dtype):
 def _window(visible, remote):
     if not remote:
         return visible, np.empty(0, "<i4")
-    mapping = dict.fromkeys(int(row) for row in visible if row >= 0)
-    unique = np.asarray(list(mapping), "<i4")
-    index = {row: n for n, row in enumerate(mapping)}
-    return np.asarray([index.get(int(row), -1) for row in visible], "<i4"), unique
+    return compact_rows(visible)
 
 
 def _plan(batch, inputs, devices, cores):

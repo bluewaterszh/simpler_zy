@@ -53,24 +53,24 @@ stripe to mask invisible positions. Empty stripes report zero.
 The root writes up to 512 positions in ascending ID order and synchronizes
 its four PEs. Reindex produces no new candidate list.
 Inside Scan, all 15 stripes join the publication barriers while ranks 0 through 9
-receive their own 513-word selection header. [Fetch](../../common/sparse_attn/fetch.py)
-(ID 56) consumes these same addresses on lanes 1 through 4, then attention
-(ID 134) consumes the local records and count. The shared home GM pool and
+receive their own 513-word selection header. [Attention](../../operators/sparse_attn/kernels/orchestration/reuse.py)
+(ID 134) follows Scan in the same graph. Each active pair reads the actual count.
+One primary delivers the selected records to both halves before local decode. The shared home GM pool and
 the source-specific compressed and split index page tables remain distinct.
 
 Each stripe reserves a bounded ID interval and a BF16 score interval.
 The merger derives their live widths from the same candidate header,
 including the position of a partial block. Only live entries move.
 The root supplies its local header directly. Nine other Cores receive
-the same full header for Fetch.
+the same full header for the attention readers.
 
 A resident rescan requires the original [L20 publication](../../common/candidate_pool.py).
-The successful K120 invocation copies each ordered 8196 B root to all
-15 receivers of its token. Hold all 120 destinations and the matching
+K138 writes the ordered 8196 B root directly in its final slot and
+distributes it to the other 14 receivers in its selection barrier round. Hold all 120 destinations and the matching
 cache generation until the rescan has completed. Reject mixed generations
 even when the replacement header has the same length or count.
 
-Plan Fetch and Scan together. Reserve the fixed Fetch views before allocating
-dynamic Scan storage. Validate the cache images and page order and complete
-the SRAM batch before issuing the deferred Fetch uploads. A partial upload
+Plan attention and Scan together. Protect fixed headers and cache inputs
+before allocating dynamic storage. Validate the cache images and page order
+and complete the SRAM batch before the single Host pool upload, if needed. A partial upload
 invalidates the preparation. The next attempt initializes a complete plan.

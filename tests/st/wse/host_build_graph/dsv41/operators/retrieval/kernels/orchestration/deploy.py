@@ -76,6 +76,7 @@ class Deployment:
             self.images,
             self.candidate_publication,
             tuple(self.outputs.get("selection_fa", {}).items()),
+            tuple(self.outputs.get("cand_pool", {}).items()),
             tuple(self.output_addresses["candidate_blocks"].items()),
             tuple(storage.arguments(args) for args in self.task_args),
         )
@@ -146,6 +147,7 @@ class ScanPlan:
     initializers: list
     selection_fa: dict
     candidates: dict
+    pool: dict
     split_table: np.ndarray
     sources: dict
     headers: dict
@@ -155,10 +157,12 @@ class ScanPlan:
 
     @property
     def outputs(self):
-        return [
-            *(("selection_fa", e) for e in self.selection_fa.values()),
-            *(("candidate_blocks", e) for e in self.candidates.values()),
-        ]
+        outputs = [("selection_fa", e) for e in self.selection_fa.values()]
+        if self.pool:
+            outputs.extend(("cand_pool", e) for e in self.pool.values())
+        else:
+            outputs.extend(("candidate_blocks", e) for e in self.candidates.values())
+        return outputs
 
     @property
     def writes(self):
@@ -219,13 +223,48 @@ def _candidate_headers(cand_pool, start, ratio):
 def _projected_placement(worker, inputs, physical, projection, c1):
     if projection is None:
         return _scan_placement(inputs, physical)
-    if c1 or inputs["ratio"] != 2 or inputs["start"] != projection.layout.start or "index_cache" not in inputs:
-        raise ValueError("in-graph Scan requires the planned C2 batch and cache")
+    if (
+        inputs["ratio"] != (1 if c1 else 2)
+        or inputs["start"] != projection.layout.start
+        or "index_cache" not in inputs
+        and not (c1 and inputs.get("cand_pool") is not None)
+    ):
+        raise ValueError("in-graph Scan requires the planned batch and cache")
     projection.validate(worker, inputs)
     placement = {(t, s): x for t, row in enumerate(projection.layout.sites) for s, x in enumerate(row)}
-    if set(placement.values()) != {divmod(i, CORES_PER_DEVICE) for i in range(CORES)}:
+    if (
+        set(placement) != {(t, s) for t in range(8) for s in range(L.STRIPES)}
+        or set(placement.values()) != {divmod(i, CORES_PER_DEVICE) for i in range(CORES)}
+        or any(x[0] != t // 2 for (t, _), x in placement.items())
+    ):
         raise ValueError("in-graph Scan does not cover all physical Cores")
+    if c1 and any(
+        tuple(projection.layout.sites[t]) != tuple(projection.layout.slots[t])
+        or projection.layout.merges[t] != projection.layout.slots[t][0]
+        for t in range(8)
+    ):
+        raise ValueError("C1 projection must retain the ordered selection and candidate sites")
     return placement
+
+
+def _fixed_destinations(memories, devices, workspace_offset, placement, pool_offset, full):
+    selection_fa, candidates, pool = {}, {}, {}
+    for t, group in enumerate(LI_GROUPS):
+        for stripe, owner in enumerate(group):
+            child, core = placement[t, stripe]
+            base = memories[child].get_base_addr(coreid=core)
+            if stripe < 10:
+                header = Endpoint(base + workspace_offset + L.HEADER, 4 * SELECTION, child, core, devices[child])
+                selection_fa[t, stripe // 5, stripe % 5] = header
+            if pool_offset is not None:
+                pool[owner] = Endpoint(base + pool_offset, 4 * CAND_POOL, child, core, devices[child])
+            if full and stripe == 0:
+                candidates[owner] = (
+                    pool[owner]
+                    if pool
+                    else Endpoint(base + workspace_offset + 2304, 4 * CAND_POOL, child, core, devices[child])
+                )
+    return selection_fa, candidates, pool
 
 
 def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=DEVICE_IDS, workspace_offset=0, projection=None):
@@ -246,12 +285,20 @@ def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=DEVICE_IDS, wor
     require_candidates(worker, devices, inputs)
     headers = _candidate_headers(cand_pool, start, ratio)
     placement = _projected_placement(worker, inputs, physical, projection, c1)
+    pool_offset = inputs.get("candidate_offset")
+    if pool_offset is not None and (
+        not c1 or ratio != 1 or rescan or type(pool_offset) is not int or pool_offset < 0 or pool_offset % 4
+    ):
+        raise ValueError("candidate_offset requires a full C1 scan and an aligned SRAM destination")
+    sites = tuple(divmod(owner, CORES_PER_DEVICE) for owner in physical[:8])
+    if "index_cache" not in inputs and "scan_q" not in inputs and inputs.get("scope_owners") is None:
+        sites = L.host_cache_sites(inputs, placement)
     sp, sources, live, cache_writes = plan_cache(
         worker,
         inputs,
         memories,
         devices,
-        physical,
+        sites,
         workspace_offset,
         blocks,
         batch=None if projection is None else projection.batch,
@@ -259,7 +306,7 @@ def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=DEVICE_IDS, wor
     context = None if "scan_q" in inputs else scan_context(inputs)
     rows = inputs.get("query_rows", 1)
     slots = {}
-    selection_fa, candidates = {}, {}
+    selection_fa, candidates, pool = {}, {}, {}
     for t, group in enumerate(LI_GROUPS):
         slots[t] = (
             projection.layout.slots[t] if projection is not None else tuple(placement[t, s] for s in range(L.STRIPES))
@@ -287,13 +334,10 @@ def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=DEVICE_IDS, wor
                 ):
                     raise ValueError("each scan requires a complete cand_pool header on its own Core")
                 live.append((f"cand_pool[{owner}]", src))
-            if c1 and s < 10:
-                base = memories[child].get_base_addr(coreid=core) + workspace_offset
-                header = Endpoint(base + L.HEADER, 4 * SELECTION, child, core, devices[child])
-                selection_fa[t, s // 5, s % 5] = header
-                if ratio == 1 and not rescan and s == 0:
-                    candidate = Endpoint(base + 2304, 4 * CAND_POOL, child, core, devices[child])
-                    candidates[owner] = candidate
+    if c1:
+        selection_fa, candidates, pool = _fixed_destinations(
+            memories, devices, workspace_offset, placement, pool_offset, ratio == 1 and not rescan
+        )
     plan = ScanPlan(
         worker,
         inputs,
@@ -306,6 +350,7 @@ def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=DEVICE_IDS, wor
         cache_writes,
         selection_fa,
         candidates,
+        pool,
         sp,
         sources,
         headers,
@@ -355,6 +400,14 @@ def _token_sites(plan, t, fragments, cache_sites, receivers, fixed_receivers):
             raise ValueError("Scan and its in-graph producers disagree on the physical stripe plan")
     elif plan.c1 or plan.inputs["ratio"] == 1:
         sites, merge = slots, slots[0]
+        if (
+            not plan.rescan
+            and plan.inputs["ratio"] == 1
+            and plan.inputs.get("scope_owners") is None
+            and not plan.inputs.get("observe_scores")
+            and plan.context is not None
+        ):
+            sites = L.full_sites(slots, fragments, cache_sites)
     else:
         sites, merge = L.choose_sites(
             slots,
@@ -387,6 +440,7 @@ def _plan_token(plan, t, cache_sites, *, receivers, fixed_receivers):
         limit = min(limit, CAND_POOL - 1)
     score_count = max(16, 1 << (max(1, (limit + 14) // 15) - 1).bit_length()) * 8
     for s, (f, x) in enumerate(zip(fragments, sites, strict=True)):
+        receiver = slots.index(x)
         flags = (
             L.ACTIVE * bool(f.rows)
             | L.MERGE * (x == merge)
@@ -398,6 +452,8 @@ def _plan_token(plan, t, cache_sites, *, receivers, fixed_receivers):
             | L.LOCAL_CACHE * (x in cache_sites)
             | L.OBSERVE * observe
             | L.CANDIDATES * blocks
+            | L.FA_REPLICA * (plan.c1 and 0 < receiver < 10)
+            | L.POOL_REPLICA * (bool(plan.pool) and receiver != 0)
         )
         pages = (
             slice(0, len(plan.split_table)) if plan.rescan else scan_page_slice(inputs["start"], inputs["ratio"], t, s)
@@ -420,9 +476,11 @@ def _plan_token(plan, t, cache_sites, *, receivers, fixed_receivers):
         full = flags & (L.ACTIVE | L.MERGE | L.ROOT | L.C1 | L.OBSERVE)
         frame.reserve("meta", 128 if full else 16, 8)
         if plan.c1:
-            if s < 10:
-                frame.reserve("header", 40 if s == 0 else 80, 8)
-            if s == 0 and blocks:
+            if receiver < 10:
+                frame.reserve("header", 40 if receiver == 0 else 80, 8)
+            if flags & L.POOL_REPLICA:
+                frame.reserve("block", 80, 8)
+            elif receiver == 0 and blocks:
                 frame.reserve("block", 40, 8)
         elif x == root:
             frame.reserve("header", 4 * SELECTION, 4)
@@ -629,14 +687,18 @@ def _directories(batch, plan, frames, arenas, views, addresses):
                 table("summaries", _remote_packets(batch, t, token, merger, arenas))
             if "return" in x.slots:
                 table("return", [selection[t][x.root]])
-            if plan.c1 and s < 10:
-                local = plan.selection_fa[t, s // 5, s % 5]
+            receiver = plan.slots[t].index(x.site)
+            if plan.c1 and receiver < 10:
+                local = plan.selection_fa[t, receiver // 5, receiver % 5]
                 out = [_operand(batch, local, write=True)]
-                if s:
+                if receiver:
                     out.append(_operand(batch, header, write=True))
                 table("header", out)
-                if "block" in x.slots:
-                    table("block", [_operand(batch, plan.candidates[group[0]], write=True)])
+            if plan.c1 and "block" in x.slots:
+                out = [_operand(batch, plan.candidates[group[0]], write=True)]
+                if receiver:
+                    out.insert(0, _operand(batch, plan.pool[group[receiver]], write=True))
+                table("block", out)
     return selection, actual
 
 
@@ -713,7 +775,7 @@ def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_rec
     elif plan.projection.batch is not batch:
         raise ValueError("Scan cannot take an in-graph projection from a different batch")
     outputs, views, local_pages, global_offset, upload, images = bind_cache(batch, plan, global_offset)
-    if plan.projection is not None:
+    if plan.projection is not None and not plan.rescan:
         if len(images) != 2 or any(image.staged is not batch for image in images) or upload is not None:
             raise ValueError("Scan needs both in-graph caches from the current batch")
         # The cache writer publishes both images after successful initialization
@@ -721,6 +783,8 @@ def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_rec
         images = ()
     if plan.c1:
         outputs["selection_fa"] = plan.selection_fa
+        if plan.pool:
+            outputs["cand_pool"] = plan.pool
     addresses = {key: {} for key in ("selected_positions", "candidate_blocks", "scan_weights", "scan_scores")}
     frames, arenas, fields = {}, {}, {}
     cache_sites = {(v.child, v.core) for v in views["split_k"].values()}

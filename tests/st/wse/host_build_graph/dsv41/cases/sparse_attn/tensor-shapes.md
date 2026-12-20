@@ -20,8 +20,10 @@ Standalone lane 0 returns BF16 `[32,512]` for each group. Reconstructed output i
 Window rows store 512 E4M3 codes plus 16 BF16 scales (544 bytes).
 Compressed rows store 256 packed E2M1 bytes plus 32 BF16 scales (320 bytes).
 Host preparation resolves static page indices before H2D. The C1 paths and
-`c2_reuse_fa` use [Fetch](../../common/sparse_attn/fetch.cpp) to supply
-lanes 1–4 with local `U8[128,320]` records and one `U32` count each.
+`c2_reuse_fa` use [paired readers](../../operators/sparse_attn/kernels/orchestration/reuse.py)
+to deliver up to 128 records of 320 bytes to each active compressed lane.
+Static window and cache rows are packed in order of first use. Repeated
+positions preserve their original order and reference the same row.
 In [L2](../layers/l2_c2_full/tensor-shapes.md), one primary per active
 segment uses dynamic Scan IDs and the real home-GM pool. An indexed
 transfer shares each read with both halves. The paired lanes decode
@@ -44,11 +46,11 @@ It reads its own contribution directly and adds ranks 0 through 4 in order.
 The common arithmetic workspace occupies 328384 bytes through the end
 of decoded KV. The output owner needs another 32768 bytes for gathered
 numerators and 32768 bytes for BF16 output at byte 361152. Its workspace
-therefore ends at byte 393920. Fetch callers reserve the full workspace
-and provide separate typed inputs. Other calls append inputs according
-to the actual Block role. Paged workspaces append a 128-byte sink and
-a 512-byte FP32 mask row. Window lanes also retain visibility and any
-remote row list. Active primaries have two 40-byte Endpoints. Temporary
+therefore ends at byte 393920. Each role appends a 128-byte sink and,
+where the valid positions are static, a 512-byte FP32 mask. Window lanes
+also retain visibility and any remote row list. Active primaries have
+two 40-byte Endpoints. Reuse inputs append the actual record capacity
+and a four-byte count where the selection length is dynamic. L2 temporary
 records and remote IDs occupy disjoint slices of the partial-output area
 before PV. A Block join after decoding protects the subsequent reuse.
 Keep input and workspace ownership until every consumer completes.
@@ -56,12 +58,12 @@ Keep input and workspace ownership until every consumer completes.
 One Group spans all four PEs on the 20 participating Cores per Device.
 The local five-Core peer tables preserve each cohort's logical rank order.
 All members execute the same barriers, including ranks without root-only arithmetic.
-Each peer read stays within its own Device.
+The reduction stays within each Device. A completed selection root can reside on another Device.
 
 ## Entry selection and precision
 
 The standalone and MLA entries launch kernel 134 with preinitialized SRAM controls.
-Fetch already supplies bound fields and enters the same attention kernel directly.
+Paged inputs use the same kernel after decoding the four local fields and the shared home view.
 The kernel uses online softmax. For each head, rank i takes the maximum
 of the sink and the scores on ranks 0 through i. It rounds the exponentials
 relative to that peak to BF16 before PV. Each rank rescales its FP32 mass

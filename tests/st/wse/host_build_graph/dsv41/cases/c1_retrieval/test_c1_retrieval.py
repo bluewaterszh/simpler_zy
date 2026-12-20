@@ -22,6 +22,12 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
     check_retrieval_registration,
     verify_full_scan,
 )
+from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.reuse_audit import (
+    check_candidate_segments,
+    check_scan_args,
+    invoke,
+    measure_initialization,
+)
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache, bind_main_cache
 from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import launch
@@ -55,7 +61,16 @@ def read(worker, endpoint, *, bf16=False, shape=None):
 
 
 def _run_whole_operator(
-    case, tmp_path, st_platform, st_device_ids, native_profile, *, chip_level, bound_cache=False, remap=False
+    case,
+    tmp_path,
+    st_platform,
+    st_device_ids,
+    native_profile,
+    *,
+    chip_level,
+    bound_cache=False,
+    remap=False,
+    fanout=False,
 ):
     assert native_profile["hardware"]["core_count"] == 30
     assert native_profile["hardware"]["pe_per_core"] == 4
@@ -82,6 +97,10 @@ def _run_whole_operator(
             if remap:
                 owners = tuple(30 * c + (29 - 7 * b + c) % 30 for c in range(4) for b in range(30))
                 inputs = dict(inputs, scope_owners=owners)
+            if fanout:
+                with pytest.raises(ValueError, match="overlaps"):
+                    scenario.deploy(worker, dict(inputs, candidate_offset=128), device_ids=devices)
+                inputs = dict(inputs, candidate_offset=6 << 20)
             bound_inputs = inputs
             global_offset = 0
             if bound_cache:
@@ -113,8 +132,9 @@ def _run_whole_operator(
                 bound_inputs = dict(inputs, main_cache=main, index_cache=pages)
                 with pytest.raises(ValueError, match="page table"):
                     scenario.deploy(worker, dict(bound_inputs, start=256), device_ids=devices)
-            deployment = scenario.deploy(worker, bound_inputs, device_ids=devices, global_offset=global_offset)
-            assert len(deployment.fixed_writes) == 88
+            with measure_initialization(tmp_path / "preparation", pool=not bound_cache):
+                deployment = scenario.deploy(worker, bound_inputs, device_ids=devices, global_offset=global_offset)
+            assert len(deployment.fixed_writes) == (200 if fanout else 88)
             if bound_cache:
                 assert deployment.next_global_offset >= main["pool"]["nbytes"]
                 assert deployment.outputs["compressed_pool"] is main["pool"]
@@ -127,8 +147,15 @@ def _run_whole_operator(
                 config.enable_chip_swimlane = chip_level
                 config.output_prefix = str(tmp_path / f"run_{generation}")
 
-                launch(worker, handle, deployment, config).wait(timeout=2400)
+                args = invoke(
+                    worker, lambda: launch(worker, handle, deployment, config), config, devices, (138,), timeout=2400
+                )
+                for child, task in enumerate(args):
+                    check_scan_args(deployment, child, task)
                 evidence.append(verify_full_scan(worker, deployment))
+                check_candidate_segments(
+                    worker, deployment, require_moved=case in ("candidate_capacity", "history_128k")
+                )
                 for name, endpoints in deployment.output_addresses.items():
                     if not endpoints or (name == "scan_scores" and not inputs.get("observe_scores")):
                         continue
@@ -146,6 +173,18 @@ def _run_whole_operator(
                         read(worker, endpoint), views["selected_positions"][LI_GROUPS[token][0]]
                     )
                 evidence[-1]["selection_replicas"] = len(selections)
+                if fanout:
+                    pool = deployment.outputs["cand_pool"]
+                    assert set(pool) == set(range(120))
+                    for group in LI_GROUPS:
+                        root = deployment.output_addresses["candidate_blocks"][group[0]]
+                        assert root is pool[group[0]]
+                        for rank in group:
+                            ep = pool[rank]
+                            assert (ep.child, ep.core) == divmod(owners[rank], 30)
+                            assert ep.nbytes == 8196
+                            np.testing.assert_array_equal(read(worker, ep), views["candidate_blocks"][group[0]])
+                    evidence[-1]["candidate_replicas"] = len(pool)
                 if previous:
                     for name, fields in views.items():
                         for owner, value in fields.items():
@@ -208,5 +247,18 @@ def test_c1_retrieval_remapped(request, tmp_path, st_platform, st_device_ids, na
         st_device_ids,
         native_profile,
         chip_level=requested_chip_level(request),
+        remap=True,
+    )
+
+
+def test_c1_candidate_delivery(request, tmp_path, st_platform, st_device_ids, native_profile):
+    _run_whole_operator(
+        "fixed_batch",
+        tmp_path,
+        st_platform,
+        st_device_ids,
+        native_profile,
+        chip_level=requested_chip_level(request),
+        fanout=True,
         remap=True,
     )

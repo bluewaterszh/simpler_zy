@@ -13,13 +13,19 @@
 #include "exchange/indexed_rows.h"
 
 namespace dsv41 {
-// C1 readers keep a complete, ordered header in each of their ten fixed slots.
-inline void publish_selection_fa(const wse::Group &group, unsigned pe, const peer::Endpoint *destinations) {
+// Both headers belong to the same ordered selection and share a readiness and consumed round.
+inline void publish_selection_fa(
+    const wse::Group &group, unsigned pe, const peer::Endpoint *destinations, const peer::Endpoint *candidates
+) {
     pipe_sync();
     group.sync();
     if (destinations) {
         auto *local = exchange::range(destinations[0], 0, 2052);
         exchange::gather_segment(pe, local, destinations[1], 0, 2052);
+    }
+    if (candidates) {
+        auto *local = exchange::range(candidates[0], 0, 8196);
+        exchange::gather_segment(pe, local, candidates[1], 0, 8196);
     }
     pipe_sync();
     group.sync();

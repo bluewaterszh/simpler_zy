@@ -34,6 +34,8 @@ enum Role : uint32_t {
     Prepadded = 256,
     Observe = 512,
     Candidates = 1024,
+    FaReplica = 2048,
+    PoolReplica = 4096,
 };
 
 struct Participant {

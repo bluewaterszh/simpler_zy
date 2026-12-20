@@ -25,17 +25,24 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
     check_groups,
     scan_roles,
 )
+from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.reuse_audit import (
+    check_reuse,
+    invoke,
+    measure_initialization,
+    poison_records,
+)
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache
 from tests.st.wse.host_build_graph.dsv41.common.deployment import COLUMNS, CORES, FA_GROUPS, LI_GROUPS, RETICLES, ROWS
+from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import same_span
 from tests.st.wse.host_build_graph.dsv41.common.index_scan_inputs import SELECTION
-from tests.st.wse.host_build_graph.dsv41.common.sparse_attn.fetch import build_program as build_fetch
-from tests.st.wse.host_build_graph.dsv41.common.sparse_attn.fetch import fetch_attention
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
-from tests.st.wse.host_build_graph.dsv41.layers.l24_c1_reindex.kernels.orchestration.deploy import (
-    bind_indexed_attention,
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import (
+    build_reindex,
+    launch_reindex,
+    prepare_reindex,
 )
-from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import build_program, launch_into
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.reuse import check_pages
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from . import application
@@ -140,7 +147,7 @@ def _joint_preflight(worker, inputs, devices, monkeypatch, reject_write):
     assert len(words) > 1 and not np.array_equal(words, np.roll(words, 1))
     base = set(worker._fixed_allocations)
     with monkeypatch.context() as guard:
-        guard.setattr(worker, "copy_to", reject_write)
+        guard.setattr(Worker, "copy_to", reject_write)
         original = pool["split_k"]
         other_worker = dict(original, image=replace(original["image"], worker=object()))
         for bad, diagnostic in (
@@ -148,7 +155,7 @@ def _joint_preflight(worker, inputs, devices, monkeypatch, reject_write):
             (dict(pool, split_table=np.roll(words, 1)), "page table"),
         ):
             with pytest.raises(ValueError, match=diagnostic):
-                bind_indexed_attention(worker, dict(inputs, index_cache=bad), device_ids=devices)
+                prepare_reindex(worker, dict(inputs, index_cache=bad), device_ids=devices)
             assert set(worker._fixed_allocations) == base
     # A new, legitimate initializer on this same Worker supersedes the old
     # image even though all addresses, logical owners and pages are identical.
@@ -167,11 +174,11 @@ def _joint_preflight(worker, inputs, devices, monkeypatch, reject_write):
         initial=altered,
     )
     with monkeypatch.context() as guard:
-        guard.setattr(worker, "copy_to", reject_write)
+        guard.setattr(Worker, "copy_to", reject_write)
         with pytest.raises(ValueError, match="generation"):
-            bind_indexed_attention(worker, dict(inputs, index_cache=original_pool), device_ids=devices)
+            prepare_reindex(worker, dict(inputs, index_cache=original_pool), device_ids=devices)
         assert set(worker._fixed_allocations) == base
-    replacement, _ = bind_indexed_attention(worker, dict(inputs, index_cache=pool), device_ids=devices)
+    replacement, _ = prepare_reindex(worker, dict(inputs, index_cache=pool), device_ids=devices)
     replacement.batch.close()
     assert set(worker._fixed_allocations) == base
     pool = bind_index_cache(
@@ -187,34 +194,41 @@ def _joint_preflight(worker, inputs, devices, monkeypatch, reject_write):
     upload = worker.copy_to
     gm = worker.device_memory(worker_id=0).get_base_addr(memory="global")
     for failure in ("pool", "workspace"):
-        wrote_pool = []
+        copies = []
 
-        def interrupt(dst, src, **kwargs):
-            if dst.identity == gm.identity:
-                if failure == "pool":
-                    raise OSError("injected Fetch pool")
-                wrote_pool.append(dst.base)
-            elif wrote_pool:
-                raise OSError("injected Fetch workspace")
+        def interrupt(_worker, dst, src, **kwargs):
+            target = "pool" if dst.identity == gm.identity else "workspace"
+            if target == failure and (failure == "pool" or len(copies) == 2):
+                raise OSError(f"injected attention {failure}")
+            copies.append(target)
             return upload(dst, src, **kwargs)
 
         with monkeypatch.context() as guard:
-            guard.setattr(worker, "copy_to", interrupt)
-            with pytest.raises(OSError, match=f"injected Fetch {failure}"):
-                bind_indexed_attention(worker, dict(inputs, index_cache=pool), device_ids=devices)
+            guard.setattr(Worker, "copy_to", interrupt)
+            with pytest.raises(OSError, match=f"injected attention {failure}"):
+                prepare_reindex(worker, dict(inputs, index_cache=pool), device_ids=devices)
+        assert set(copies) == {"workspace"} and (len(copies) == 2 if failure == "workspace" else len(copies) > 2)
         assert set(worker._fixed_allocations) == base
     np.testing.assert_array_equal(read(worker, pool["split_pages"]["addresses"][0], words.shape, "<u4"), old)
-    scan, bound = bind_indexed_attention(worker, dict(inputs, index_cache=pool), device_ids=devices)
-    assert bound.pending is None
+    scan, bound = prepare_reindex(worker, dict(inputs, index_cache=pool), device_ids=devices)
+    assert bound["source"].published and bound["source"].upload is None
     scan.batch.close()
     assert set(worker._fixed_allocations) == base
 
 
-def _rescan(worker, deployment, fetch, launch, inputs):
+def _rescan(worker, deployment, attention, handle, config, inputs):
     assert len(deployment.fixed_writes) == 80
     deployment.validate()
-    fetch.validate()
-    deployment.batch.launch(worker, launch).wait(timeout=1800)
+    attention.validate()
+    poison_records(worker, attention, upload)
+    args = invoke(
+        worker,
+        lambda: launch_reindex(worker, handle, deployment, attention, config),
+        config,
+        deployment.device_ids,
+        (138, 134),
+        timeout=1800,
+    )
     roles = scan_roles(worker, deployment)
     assert roles["launched_scan_cores_per_device"] == [30] * 4
     _check_summaries(roles["scan_roles"], inputs["cand_pool"], inputs["start"], inputs["ratio"])
@@ -223,7 +237,7 @@ def _rescan(worker, deployment, fetch, launch, inputs):
     }
     assert len(regions) == 16
     check_cache_readers(worker, regions.values())
-    return roles
+    return roles, args
 
 
 def _check_summaries(roles, headers, start, ratio):
@@ -242,35 +256,41 @@ def _check_summaries(roles, headers, start, ratio):
         assert sum(r["selection_bytes"] for r in members) == 9 * 2052
 
 
-def _reject_aliases(worker, deployment, fetch, records, inputs, devices, monkeypatch, reject_write):
+def _reject_aliases(worker, deployment, attended, records, inputs, devices, monkeypatch, reject_write):
     # Scan cannot overwrite a live page while publishing a C1 selection.
-    pages = {key: fields["pages"] for key, fields in fetch.endpoints.items()}
+    size = 4 * len(inputs["table"])
+    pages = {
+        key: Endpoint(
+            worker.device_memory(worker_id=ep.child).get_base_addr(coreid=ep.core) + (78 << 20),
+            size,
+            ep.child,
+            ep.core,
+            ep.device_id,
+        )
+        for key, ep in deployment.outputs["selection_fa"].items()
+    }
     metadata = deployment.arenas[0, 0].slice(0, 128)
-    pages[0, 0, 0] = metadata.slice(0, pages[0, 0, 0].nbytes)
+    checked = dict(inputs, page_bindings=pages, page_count=len(inputs["table"]))
+    check_pages(worker, checked, devices, writes=(("Scan metadata", metadata),))
+    pages[0, 0, 0] = metadata.slice(0, size)
     control = read(worker, metadata.address, (32,), "<u4")
     with monkeypatch.context() as guard:
-        guard.setattr(worker, "copy_to", reject_write)
+        guard.setattr(Worker, "copy_to", reject_write)
         with pytest.raises(ValueError, match="overlaps writable"):
-            fetch_attention(
-                worker,
-                dict(inputs, page_bindings=pages, page_count=len(inputs["table"])),
-                deployment.outputs["selection_fa"],
-                device_ids=devices,
-                extra_writes=(("Scan metadata", metadata),),
-            )
+            check_pages(worker, checked, devices, writes=(("Scan metadata", metadata),))
     np.testing.assert_array_equal(read(worker, metadata.address, (32,), "<u4"), control)
     arena = records[0].address
     pages[0, 0, 0] = Endpoint(arena, pages[0, 0, 0].nbytes, 0, 0, devices[0])
     original = read(worker, arena, (1,), "<u4")
     with pytest.raises(ValueError, match="overlaps writable"):
-        bind_indexed_attention(
+        prepare_reindex(
             worker,
             dict(inputs, start=inputs["start"] + 1, page_bindings=pages, page_count=len(inputs["table"])),
             device_ids=devices,
         )
     np.testing.assert_array_equal(read(worker, arena, (1,), "<u4"), original)
     deployment.validate()
-    fetch.validate()
+    attended.validate()
 
 
 @pytest.mark.parametrize(
@@ -287,8 +307,7 @@ def test_c1_reindex_fa(request, case, remap, tmp_path, st_platform, st_device_id
     assert native_profile["hardware"]["pe_per_core"] == 4
     devices = tuple(st_device_ids)
     assert len(devices) == 4
-    program = build_program(tmp_path / "build")
-    fetch_program = build_fetch(tmp_path / "fetch")
+    program = build_reindex(tmp_path / "build")
     worker = Worker(
         level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids, num_sub_workers=0
     )
@@ -311,7 +330,7 @@ def test_c1_reindex_fa(request, case, remap, tmp_path, st_platform, st_device_id
                 _joint_preflight(worker, inputs, devices, monkeypatch, reject_write)
             if case == "fixed_batch" and not remap:
                 with monkeypatch.context() as guard:
-                    guard.setattr(worker, "copy_to", reject_write)
+                    guard.setattr(Worker, "copy_to", reject_write)
                     for bad in (
                         dict(query_codes=inputs["query_codes"][..., :-1]),
                         dict(scan_weights=inputs["scan_weights"][:, :-1]),
@@ -319,7 +338,7 @@ def test_c1_reindex_fa(request, case, remap, tmp_path, st_platform, st_device_id
                         dict(start=256, cand_pool=[[16]] * 8),
                     ):
                         with pytest.raises(ValueError):
-                            bind_indexed_attention(worker, dict(inputs, **bad), device_ids=devices)
+                            prepare_reindex(worker, dict(inputs, **bad), device_ids=devices)
 
             per_device = ROWS * COLUMNS
             owners = range(CORES)
@@ -331,7 +350,8 @@ def test_c1_reindex_fa(request, case, remap, tmp_path, st_platform, st_device_id
                     child * per_device + core for child in range(RETICLES) for core in reversed(range(per_device))
                 )
                 inputs = dict(inputs, scope_owners=owners)
-            deployment, fetch = bind_indexed_attention(worker, inputs, device_ids=devices)
+            with measure_initialization(tmp_path / "preparation", pool=True):
+                deployment, attended = prepare_reindex(worker, inputs, device_ids=devices)
             assert not deployment.output_addresses["candidate_blocks"]
             selected = deployment.outputs["selected_positions"]
             records = deployment.output_addresses["selected_positions"]
@@ -340,32 +360,30 @@ def test_c1_reindex_fa(request, case, remap, tmp_path, st_platform, st_device_id
             for owner, endpoint in records.items():
                 assert selected[owner] == endpoint.tensor(shapes=(1, header_bytes), dtype=DataType.UINT8)
             handle = worker.register(program)
-            fetch_handles = fetch_program.register(worker, fetch)
             previous = None
             for generation in range(2):
                 config = CallConfig()
                 config.enable_chip_swimlane = requested_chip_level(request)
                 config.output_prefix = str(tmp_path / f"run_{generation}")
 
-                def launch(orch, _args, _config):
-                    ready = launch_into(orch, handle, deployment, config)
-                    fetch.launch(orch, fetch_handles, config, dependencies=(ready,))
-
-                roles = _rescan(worker, deployment, fetch, launch, inputs)
+                roles, submitted = _rescan(worker, deployment, attended, handle, config, inputs)
                 (tmp_path / f"scan_roles_{generation}.json").write_text(json.dumps(roles, indent=2) + "\n")
                 attention = {}
-                for group, endpoint in zip(FA_GROUPS, fetch.output_endpoints, strict=True):
+                for group, endpoint in zip(FA_GROUPS, attended.output_endpoints, strict=True):
                     bits = read(worker, endpoint.address, (32, 512), "<u2")
                     attention[group[0]] = (bits.astype("<u4") << 16).view("<f4")
                 views["attention"] = attention
                 views["selected_positions"] = {
                     owner: read(worker, endpoint.address, (1, 513), "<i4") for owner, endpoint in records.items()
                 }
+                rows = [views["selected_positions"][group[0]][0] for group in LI_GROUPS]
+                ids = [row[1 : 1 + row[0]] for row in rows]
+                check_reuse(worker, attended, submitted, inputs, ids, scan=deployment)
                 replicas = deployment.outputs["selection_fa"]
                 assert len(replicas) == 80
                 copies = {}
                 for (token, half, lane), endpoint in replicas.items():
-                    assert same_span(endpoint, fetch.endpoints[token, half, lane]["selection"])
+                    assert same_span(endpoint, attended["endpoints"][token, half, lane]["selection"])
                     owner = FA_GROUPS[2 * token + half][lane]
                     assert (endpoint.child, endpoint.core) == divmod(owners[owner], per_device)
                     copies[owner] = read(worker, endpoint.address, (1, 513), "<i4")
@@ -378,10 +396,8 @@ def test_c1_reindex_fa(request, case, remap, tmp_path, st_platform, st_device_id
                             np.testing.assert_array_equal(value, previous[name][owner])
                 previous = views.copy()
             worker.unregister(handle)
-            worker.unregister(fetch_handles["attention"])
-            worker.unregister(fetch_handles["fetch"])
             if case == "fixed_batch" and not remap:
-                _reject_aliases(worker, deployment, fetch, records, inputs, devices, monkeypatch, reject_write)
+                _reject_aliases(worker, deployment, attended, records, inputs, devices, monkeypatch, reject_write)
             deployment.batch.close()
             return views
 

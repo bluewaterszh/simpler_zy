@@ -43,6 +43,9 @@ When requested, `scan_scores` exposes BF16 [max(16, padded),8] per stripe.
 
 Standalone preparation rounds scaled FP32 weights to BF16, initializes
 the read-only caches and exposes `scan_weights` on all 120 Cores.
+In the absence of explicit placement, Host K/S replicas are assigned
+together to the eight largest consuming intervals. Bound caches retain
+their producer placements and immutable page order.
 The device entry is `retrieval_scan_and_select` (ID 138).
 The [L2 graph](../layers/l2_c2_full/tensor-shapes.md) uses the already
 scaled upstream weights. K138 and paged K134 share a single submission.

@@ -16,3 +16,11 @@ extern "C" void bound_attention(const ChipTaskArgs &args) {
     dsv41::orchestration::Composition graph;
     dsv41::sparse_attn::deploy(graph, args);
 }
+
+extern "C" OrchestrationConfig paged_attention_config(const ChipTaskArgs &) {
+    return {.expected_arg_count = dsv41::sparse_attn::PagedTensors + dsv41::sparse_attn::PagedScalars};
+}
+extern "C" void paged_attention(const ChipTaskArgs &args) {
+    dsv41::orchestration::Composition graph;
+    dsv41::sparse_attn::deploy_paged(graph, args, 0, 0);
+}

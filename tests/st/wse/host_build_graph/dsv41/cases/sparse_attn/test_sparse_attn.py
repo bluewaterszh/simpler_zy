@@ -15,6 +15,7 @@ import pytest
 from simpler import Worker
 from simpler.task_interface import CallConfig
 
+from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.reuse_audit import invoke, measure_initialization
 from tests.st.wse.host_build_graph.dsv41.common.deployment import FA_GROUPS
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn import program
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.layout import QUERY
@@ -59,22 +60,33 @@ def test_sparse_attn(request, case, remap, tmp_path, st_platform, st_device_ids,
 
         handle = worker.register(program.build_program(tmp_path / "build"))
 
+        invocations = iter(("original", "changed"))
+
         def run(inputs):
             if remap:
                 owners = tuple(30 * c + (29 - 7 * b + c) % 30 for c in range(4) for b in range(30))
                 inputs = dict(inputs, scope_owners=owners)
-            deployment = program.prepare(worker, inputs, device_ids=device_ids)
+            version = next(invocations)
+            with measure_initialization(tmp_path / f"prepare-{version}", pool=False):
+                deployment = program.prepare(worker, inputs, device_ids=device_ids)
             if remap:
                 for endpoint, group in zip(deployment.output_endpoints, FA_GROUPS, strict=True):
                     assert (endpoint.child, endpoint.core) == divmod(owners[group[0]], 30)
             config = CallConfig()
             config.enable_chip_swimlane = requested_chip_level(request)
-            config.output_prefix = str(tmp_path / "run")
+            config.output_prefix = str(tmp_path / version)
 
             # The last block consumes the final 32 heads, including the end of the complete Host tensor.
             query = deployment["allocations"][-1][-1] + QUERY
-            check(deployment, deployment["tasks"])
-            program.launch(worker, handle, deployment, config).wait(timeout=600)
+            submitted = invoke(
+                worker,
+                lambda: program.launch(worker, handle, deployment, config),
+                config,
+                device_ids,
+                (134,),
+                timeout=600,
+            )
+            check(deployment, submitted)
             staging = worker.create_buffer(65536)
             try:
                 worker.copy_from(staging, query)
@@ -119,5 +131,6 @@ def test_sparse_attn(request, case, remap, tmp_path, st_platform, st_device_ids,
         tolerance = None if case == "rounding_sink" else golden.SPARSE_ATTN
         verdict = golden.measure(actual, reference, tolerance)
         assert verdict["passed"], verdict
+        worker.unregister(handle)
     finally:
         worker.close()

@@ -18,7 +18,7 @@ Ties favor smaller global IDs. Local packets retain raw BF16 scores.
 Final sorting ranks the selected IDs in 32-ID tiles, using an INT_MAX
 sentinel for a short tile. Only the final IDs enter the public header.
 
-L20 scans the full history, publishes Top-512 positions and up to 2048 candidate blocks, and exposes the main KV pool for Fetch.
+L20 scans the full history, publishes Top-512 positions and up to 2048 candidate blocks, and exposes the main KV pool for attention.
 
 In L24, [C1 Reindex](../c1_reindex_fa/tensor-shapes.md) reads one `cand_pool` row (`I32[2049]`) per Core. Each stripe receives the full split page table because the candidate blocks can appear in any order. It rescores the listed blocks and publishes up to 512 positions per query. An empty row selects no positions.
 
@@ -57,7 +57,16 @@ barriers in [publish_selection_fa](../../common/selection_fa.h). Rank
 zero supplies its own header and ranks 1 through 9 gather 2052 bytes each.
 Each of the eighty local headers is checked against its query root.
 
-L20 distributes the candidate header to all 120 Cores (ID 120), then runs [Fetch](../../common/sparse_attn/fetch.py) (ID 56) and [sparse attention](../sparse_attn/tensor-shapes.md) (ID 134). The main pool remains live through the final cache consumer.
+In L20 the eight ordered candidate roots are also the final local copies.
+The same publication round delivers the full 8196-byte header to the
+remaining 112 Cores. [Sparse attention](../sparse_attn/tensor-shapes.md)
+(ID 134) consumes Scan's real selection headers in the same graph.
+The main pool remains live through the final cache consumer.
+
+Without a placement override, Host inputs place the eight K and scale
+replicas on the largest jointly consumed ranges. A score stripe can move
+within its token group. The fixed output root and receiver positions
+stay in logical order, independently of the scoring order.
 
 Standalone cases check position and candidate headers against independent
 scores. Every scan weight is checked exactly and again by the logical

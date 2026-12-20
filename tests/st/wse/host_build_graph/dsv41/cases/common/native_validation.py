@@ -169,7 +169,14 @@ def scan_roles(worker, scan):
             if not flags & 16:
                 assert bool(flags & 1) == bool(count)
             sender = bool(count and not flags & 2)
-            broadcast = bool(flags & 8 and 0 < stripe < 10)
+            broadcast = bool(flags & 2048)
+            if flags & 8:
+                header_sites = {
+                    (ep.child, ep.core) for (t, _, _), ep in scan.outputs["selection_fa"].items() if t == token
+                }
+                assert len(header_sites) == 10
+                assert broadcast == ((child, arena.core) in header_sites and not flags & 2)
+                assert bool(flags & 4096) == ("cand_pool" in scan.outputs and not flags & 2)
             payload = 6 * (min(count, 512) + (len(span) if flags & 1024 else 0)) if sender else 0
             roles.append(
                 dict(
@@ -192,7 +199,7 @@ def scan_roles(worker, scan):
                     header_sender=bool(flags & 2 and flags & 64),
                     header_receiver=bool(flags & 4 and flags & 64),
                     header_bytes=4 * (1 + min(visible, 512)) if flags & 2 and flags & 64 else 0,
-                    selection_sender=bool(flags & 8 and not stripe),
+                    selection_sender=bool(flags & 8 and flags & 2),
                     selection_receiver=broadcast,
                     selection_bytes=2052 if broadcast else 0,
                     selection_barrier=bool(flags & 8),

@@ -153,10 +153,12 @@ inline void select_local(
         pipe_sync();
         block.sync();
         const bool root = p.member.roles & Role::Merge;
-        auto *out = root ? reinterpret_cast<int32_t *>(frame + p.compact_ids) + p.total :
+        // gather() leaves the merge stripe's block pairs in place after all preceding stripes.
+        const auto offset = p.total + slice.first;
+        auto *out = root ? reinterpret_cast<int32_t *>(frame + p.compact_ids) + offset :
                            reinterpret_cast<int32_t *>(frame + p.ids + ((6 * slice.take() + 3) & ~3u));
         auto *values =
-            root ? reinterpret_cast<BF *>(frame + p.compact_scores) + p.total : reinterpret_cast<BF *>(out + blocks);
+            root ? reinterpret_cast<BF *>(frame + p.compact_scores) + offset : reinterpret_cast<BF *>(out + blocks);
         const int m = qli_topk_cooperative::select<true, false>(
             values, out, maxima, nullptr, blocks, 2048, slice.first, scratch, pe, block
         );

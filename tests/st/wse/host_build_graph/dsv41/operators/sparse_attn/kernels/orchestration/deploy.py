@@ -13,7 +13,6 @@ from dataclasses import dataclass
 import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from tests.st.wse.host_build_graph.dsv41.common import host_binding
 from tests.st.wse.host_build_graph.dsv41.common.deployment import (
     allocate_frames,
     core_lists,
@@ -23,7 +22,18 @@ from tests.st.wse.host_build_graph.dsv41.common.deployment import (
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.common.topology import CORES_PER_DEVICE, FA_GROUPS, scope_placement
 
-from .layout import ALL_STATS, FIELDS, GATHERED_O, KV_BLOCK, OUTPUT, PAGED_FIELDS, QUERY, WORKSPACE_BYTES
+from .layout import (
+    ALL_STATS,
+    FIELDS,
+    GATHERED_O,
+    KV_BLOCK,
+    MASK_BYTES,
+    OUTPUT,
+    PAGED_FIELDS,
+    QUERY,
+    SINK_BYTES,
+    WORKSPACE_BYTES,
+)
 
 DEVICE_IDS = (0, 1, 2, 3)
 
@@ -44,83 +54,6 @@ class Deployment:
     output_endpoints: tuple
     workspaces: dict
     device_ids: tuple
-
-
-@dataclass(frozen=True)
-class FetchedRows:
-    bindings: dict
-    workspaces: dict
-    scope_owners: tuple
-
-
-def _fetch_inputs(worker, rows, device_ids):  # noqa: PLR0912
-    """Bind existing device views; retain workspace ownership through completion.
-
-    Keys are (token, half, lane). Values are ordinary Tensor field bindings.
-    Selected cache lanes consume one u32 count and up to 128 local 320-byte records.
-    query_compact=True packs 32 real heads into four groups of eight live and eight padded rows.
-    Each workspace is a DeviceAddress of at least WORKSPACE_BYTES on placement().
-    """
-    bindings, workspaces, scope_owners = rows.bindings, rows.workspaces, rows.scope_owners
-    memories = require_die(worker, device_ids)
-    live, writes = [], []
-    physical = scope_placement(scope_owners)
-    cores = [[] for _ in device_ids]
-    # All eighty inputs remain live while every workspace is initialized.
-    for token in range(8):
-        child = token // 2
-        for half in range(2):
-            for lane in range(5):
-                key = token, half, lane
-                _, core = placement(*key, device_ids, physical)
-                cores[child].append(core)
-                fields = bindings[key]
-                required = {"query", "sink", "window", "visible", "selection", "cache"}
-                required.update(("records", "lengths") if lane else ("unused",))
-                if "unused" in fields and (lane != 0 or "records" in fields or "lengths" in fields):
-                    raise ValueError("only the window lane accepts unused record slots")
-                if "records" in fields:
-                    if (
-                        lane == 0
-                        or fields["records"].dtype != DataType.UINT8.value
-                        or tuple(fields["records"].shapes) != (128, 320)
-                        or tuple(fields["records"].strides) != (320, 1)
-                    ):
-                        raise ValueError("cache records require a cache lane and a [128,320] byte Tensor")
-                    lengths = fields.get("lengths")
-                    if lengths is None or lengths.dtype != DataType.UINT32.value or tuple(lengths.shapes) != (1,):
-                        raise ValueError("each selected cache lane requires one u32 count")
-                if missing := required.difference(fields):
-                    raise ValueError(f"sparse-attention binding {key} lacks {sorted(missing)}")
-                if fields.get("query_compact", False) and not fields.get("chained", True):
-                    raise ValueError("compact sparse-attention query requires chained packing")
-                writes.append(
-                    (
-                        f"workspace{key}",
-                        Endpoint(
-                            workspaces[key],
-                            WORKSPACE_BYTES,
-                            child,
-                            core,
-                            device_ids[child],
-                        ),
-                    )
-                )
-                for name in FIELDS:
-                    if name == "workspace" or name not in fields:
-                        continue
-                    source = host_binding.tensor_endpoint(
-                        fields[name],
-                        memories[child],
-                        child=child,
-                        core=core,
-                        device_id=device_ids[child],
-                        allow_global=name in ("window", "cache"),
-                    )
-                    if source is not None:
-                        live.append((f"{name}{key}", source))
-    host_binding.validate(memories, device_ids, live=live, writes=writes)
-    return bindings, workspaces, cores
 
 
 def _package(bindings, workspaces, device_ids, cores, group, *, paged=None):
@@ -147,9 +80,6 @@ def _package(bindings, workspaces, device_ids, cores, group, *, paged=None):
                     if workspace.nbytes < size:
                         raise ValueError("sparse-attention workspace exceeds its SRAM window")
                     native = dict(fields)
-                    # All Blocks in a WSE launch require the same dtype in every Tensor slot.
-                    if "unused" in fields:
-                        native["records"], native["lengths"] = fields["unused"]
                     native["workspace"] = workspace.tensor(shapes=(size,), dtype=DataType.UINT8)
                     for name in slots:
                         direction = TensorArgType.INOUT if name == "workspace" else TensorArgType.INPUT
@@ -202,6 +132,9 @@ class Binding(dict):
     def output_endpoints(self):
         return self["outputs"]["attention"]
 
+    def validate(self):
+        self["source"].validate(self)
+
 
 def _resident(batch, source, devices, child, owner, shape, dtype):
     if not isinstance(source, dict):
@@ -225,8 +158,13 @@ def _positions(inputs, visible, cache, token, lane):
         return np.array_split(visible[token], 5)[lane]
     if not lane:
         return visible[token]
-    ids = np.asarray(inputs["cache_ids"])[token, 128 * (lane - 1) : 128 * lane].astype("<i4")
+    ids = np.asarray(inputs["cache_ids"])[token, 128 * (lane - 1) : 128 * lane]
     table = np.asarray(inputs["table"])
+    if ids.dtype.kind not in "iu" or np.any(ids < -1) or np.any(ids > 0x7FFFFFFF):
+        raise ValueError("cache selection requires valid signed 32-bit positions")
+    if table.ndim != 1 or table.dtype.kind not in "iu":
+        raise ValueError("invalid sparse attention page table")
+    ids = ids.astype("<i4")
     valid = ids >= 0
     selected = ids[valid]
     if ids.size != 128 or np.any(selected // 128 >= len(table)):
@@ -237,6 +175,14 @@ def _positions(inputs, visible, cache, token, lane):
         raise ValueError("cache selection exceeds pool")
     ids[valid] = rows
     return ids
+
+
+def compact_rows(positions):
+    """Preserve slot order and repeated row references when packing a subset of records."""
+    mapping = dict.fromkeys(int(row) for row in positions if row >= 0)
+    rows = np.asarray(list(mapping), "<i4")
+    ranks = {row: rank for rank, row in enumerate(mapping)}
+    return np.asarray([ranks.get(int(row), -1) for row in positions], "<i4"), rows
 
 
 def _plan(batch, inputs, device_ids, cores):
@@ -266,9 +212,17 @@ def _plan(batch, inputs, device_ids, cores):
             positions = _positions(inputs, visible, cache, token, lane)
             end = GATHERED_O if lane else WORKSPACE_BYTES
             pool = cache if cached else window
-            pool_bytes = pool.nbytes if w is None else w.nbytes if w.core != core else 0
-            pool_offset = end + 128 + ((positions.nbytes + 63) // 64) * 64
-            sizes[child].append(pool_offset + pool_bytes if pool_bytes else end + 128 + positions.nbytes)
+            if w is None:
+                positions, rows_used = compact_rows(positions)
+                pool = pool[rows_used]
+            elif w.core != core:
+                positions, pool = compact_rows(positions)
+            else:
+                pool = None
+            pool_bytes = pool.nbytes if pool is not None else 0
+            prefix = end + SINK_BYTES + MASK_BYTES
+            pool_offset = prefix + ((positions.nbytes + 63) // 64) * 64
+            sizes[child].append(pool_offset + pool_bytes if pool_bytes else prefix + positions.nbytes)
             plans[token, half, lane] = q, w, positions, end, pool, pool_offset, cached
 
     return plans, sizes, query, cache, sink
@@ -293,13 +247,8 @@ def _workspace(batch, field, valid, *, compact, root):
         batch.runtime_write(field(GATHERED_O, (WORKSPACE_BYTES - GATHERED_O,)))
 
 
-def prepare(batch, inputs, *, device_ids, group_id, placement, worker=None):
+def prepare(batch, inputs, *, device_ids, group_id, placement):
     _validate_group(group_id)
-    if isinstance(inputs, FetchedRows):
-        if batch is not None or placement is not None:
-            raise ValueError("Fetch owns its placement and registered workspaces")
-        fields, workspaces, cores = _fetch_inputs(worker, inputs, device_ids)
-        return _package(fields, workspaces, device_ids, cores, group_id)
     cores = placement_rows(inputs.get("scope_owners"), placement)
     memories = require_die(batch.worker, device_ids)
     for child, memory in enumerate(memories):
@@ -308,14 +257,18 @@ def prepare(batch, inputs, *, device_ids, group_id, placement, worker=None):
             != memory.get_base_addr(coreid=0, deviceid=device_ids[child]).identity
         ):
             raise ValueError("attention Device order differs from Worker")
-    if "scan" in inputs:
-        from . import paged  # noqa: PLC0415
+    if "scan" in inputs or any(k in inputs for k in ("selection_fa", "selection_sources", "ids")):
+        from . import paged, reuse  # noqa: PLC0415
 
         if group_id != 2:
             raise ValueError("paged attention requires the complete die Group 2")
-        plan = paged.fields(batch, inputs, device_ids, cores, memories, _workspace)
+        if "scan" in inputs:
+            plan = paged.fields(batch, inputs, device_ids, cores, memories, _workspace)
+        else:
+            fixed = placement is not None or inputs.get("scope_owners") is not None
+            plan = reuse.fields(batch, inputs, device_ids, cores, memories, _workspace, fixed=fixed)
         prepared = _package(plan.bindings, plan.workspaces, device_ids, plan.cores, group_id, paged=plan)
-        return Binding(
+        binding = Binding(
             worker=batch.worker,
             batch=batch,
             cleanup=plan.cleanup,
@@ -326,6 +279,9 @@ def prepare(batch, inputs, *, device_ids, group_id, placement, worker=None):
             outputs={"attention": prepared.output_endpoints},
             plans=plan,
         )
+        if "scan" not in inputs:
+            plan.source.attach(binding)
+        return binding
     plans, sizes, query, cache, sink = _plan(batch, inputs, device_ids, cores)
     allocations, cleanup = allocate_frames(batch, memories, cores, sizes)
     fields, workspaces = {}, {}
@@ -350,7 +306,7 @@ def prepare(batch, inputs, *, device_ids, group_id, placement, worker=None):
                 int(q is not None),
                 int(q is not None),
                 0,
-                pool_offset if remote else 0,
+                len(pool) if remote else 0,
                 len(cache),
                 len(positions),
                 int(cached),
@@ -368,20 +324,23 @@ def prepare(batch, inputs, *, device_ids, group_id, placement, worker=None):
         valid = np.zeros(128, bool)
         valid[: len(positions)] = positions >= 0
         _workspace(batch, field, valid, compact=q is not None, root=not lane)
+        static(end + SINK_BYTES, np.where(valid, 0.0, -np.inf).astype("<f4"), DataType.FLOAT32)
         if w is None:
-            pool_tensor = static(pool_offset, pool, DataType.UINT8)
+            pool_tensor = (
+                static(pool_offset, pool, DataType.UINT8) if len(pool) else address.tensor((1,), DataType.UINT8)
+            )
         else:
             pool_tensor = w.tensor
-            if remote:
-                batch.runtime_write(field(pool_offset, (w.nbytes,)))
         fields[key] = dict(
             size=sizes[child][local],
             query=q_tensor,
             sink=static(end, sink[32 * half : 32 * (half + 1)], DataType.FLOAT32),
-            positions=static(end + 128, positions, DataType.INT32),
+            positions=static(end + SINK_BYTES + MASK_BYTES, positions, DataType.INT32),
             window=pool_tensor,
             cache=pool_tensor,
         )
+        if remote and len(pool):
+            fields[key]["visible"] = static(pool_offset, pool, DataType.INT32)
     prepared = _package(fields, workspaces, device_ids, cores, group_id)
     return Binding(
         worker=batch.worker,

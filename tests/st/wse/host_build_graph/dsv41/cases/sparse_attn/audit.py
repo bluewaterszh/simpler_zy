@@ -56,8 +56,10 @@ def check(binding, arguments):
                 assert query == ledger.resolve(q.tensor)
             if w is not None:
                 assert records == ledger.resolve(w.tensor)
-            else:
+            elif pool.nbytes:
                 assert records.allocation == arena.allocation and records.offset == pool_offset
+            else:
+                assert records.allocation == arena.allocation and records.offset == 0 and records.nbytes == 1
             for name, operand in (
                 ("query", query),
                 ("cache" if cached else "window", records),
@@ -65,11 +67,14 @@ def check(binding, arguments):
                 ("positions", slots),
                 ("workspace", arena),
             ):
+                if name in ("window", "cache") and pool is not None and not pool.nbytes:
+                    continue
                 transfer = None
                 if operand.owner != executing and (
                     (name == "query" and q is not None) or (name == "window" and w is not None)
                 ):
-                    transfer = Transfer("exchange::gather_rows", (operand.owner, executing), (rank,), operand.nbytes)
+                    nbytes = len(pool) * 544 if name == "window" else operand.nbytes
+                    transfer = Transfer("exchange::gather_rows", (operand.owner, executing), (rank,), nbytes)
                 accesses.append(
                     Access(
                         name, rank, executing, operand, "TLOAD" if name != "positions" else "scalar", "read", transfer
@@ -77,12 +82,17 @@ def check(binding, arguments):
                 )
             accesses.append(Access("workspace", rank, executing, arena, "TSTORE", "write"))
             layout = dict(
-                workspace=(0, sink.offset), sink=(sink.offset, sink.nbytes), slots=(slots.offset, slots.nbytes)
+                workspace=(0, sink.offset),
+                sink=(sink.offset, sink.nbytes),
+                mask=(sink.offset + 128, 512),
+                slots=(slots.offset, slots.nbytes),
             )
-            required = dict(workspace=328384 if lane else 393920, sink=128, slots=positions.nbytes)
-            if w is None or w.core != core:
-                layout["records"] = (pool_offset, records.nbytes)
-                required["records"] = pool.nbytes if w is None else 256 * 544
+            required = dict(workspace=328384 if lane else 393920, sink=128, mask=512, slots=positions.nbytes)
+            if pool is not None and pool.nbytes:
+                payload = records if w is None else fields[start + 7]
+                assert payload.owner == executing and payload.allocation == arena.allocation
+                layout["records"] = (payload.offset, payload.nbytes)
+                required["records"] = pool.nbytes
             with worker._fixed_memory_lock:
                 buffer, origin, offset, reserved = worker._fixed_allocations[arena.allocation]
                 peak = max(

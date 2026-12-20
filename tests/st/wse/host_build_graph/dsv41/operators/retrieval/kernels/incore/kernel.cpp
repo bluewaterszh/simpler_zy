@@ -102,9 +102,11 @@ extern "C" void retrieval_scan_and_select(int64_t *args) {
     }
     if (roles & Role::C1) {
         const peer::Endpoint *headers = nullptr;
-        if (member.stripe > 0 && member.stripe < 10)
-            headers = reinterpret_cast<const peer::Endpoint *>(frame + plan->header);
-        dsv41::publish_selection_fa(group, pe, headers);
+        const peer::Endpoint *candidates = nullptr;
+        if (roles & Role::FaReplica) headers = reinterpret_cast<const peer::Endpoint *>(frame + plan->header);
+        if (roles & Role::PoolReplica)
+            candidates = reinterpret_cast<const peer::Endpoint *>(frame + plan->block_output);
+        dsv41::publish_selection_fa(group, pe, headers, candidates);
     }
     pipe_sync();
     // Empty stripes participate too. Do not release the cross-chip cache readers early.

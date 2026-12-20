@@ -15,8 +15,8 @@ from simpler import Worker
 from simpler.task_interface import CallConfig, DataType
 from simpler.wse import SramBinding
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.measurement import collect
 from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.audit import check
+from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.reuse_audit import invoke, measure_initialization
 from tests.st.wse.host_build_graph.dsv41.common.deployment import allocate_frames
 from tests.st.wse.host_build_graph.dsv41.common.topology import COLUMNS, FA_GROUPS, RETICLES, ROWS
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn import program
@@ -100,7 +100,7 @@ def test_swa(request, case, tmp_path, st_platform, st_device_ids, native_profile
                 inputs = dict(inputs, scope_owners=owners)
             values = {name: value.data if hasattr(value, "axes") else value for name, value in inputs.items()}
             values["visible"] = values.pop("slots")
-            with collect(tmp_path / "preparation") as events:
+            with measure_initialization(tmp_path / "preparation", pool=False) as events:
                 deployment = program.prepare(worker, values, device_ids=devices)
             assert events and all(event["op"] == "h2d" and event["memory"] == "sram" for event in events)
             if case == "spread_window":
@@ -113,19 +113,23 @@ def test_swa(request, case, tmp_path, st_platform, st_device_ids, native_profile
             previous = None
             for generation in range(3 if case in ("padded_window", "spread_window") else 2):
                 if generation == 2:
-                    deployment = _resident(worker, devices, values)
+                    with measure_initialization(tmp_path / "resident", pool=False):
+                        deployment = _resident(worker, devices, values)
                     check(deployment, deployment["bindings"].arguments())
                 config = CallConfig()
                 config.enable_chip_swimlane = requested_chip_level(request)
                 config.output_prefix = str(tmp_path / f"run_{generation}")
 
-                check(deployment, deployment["tasks"])
-                with collect(tmp_path / f"run_{generation}") as events:
-                    program.launch(worker, handles, deployment, config).wait(timeout=1800)
-                ops = [event["op"] for event in events]
-                assert ops.count("submit") == ops.count("submit_next_level_group") == 1
-                assert ops.count("wait") == 1 + (generation == 1)
-                assert "h2d" not in ops and "submit_next_level" not in ops
+                submitted = invoke(
+                    worker,
+                    lambda: program.launch(worker, handles, deployment, config),
+                    config,
+                    devices,
+                    (134,),
+                    timeout=1800,
+                    replay=generation == 1,
+                )
+                check(deployment, submitted)
                 bits = np.stack(
                     [read(worker, endpoint.address, (32, 512), "<u2") for endpoint in deployment.output_endpoints]
                 )
@@ -133,6 +137,7 @@ def test_swa(request, case, tmp_path, st_platform, st_device_ids, native_profile
                 if previous is not None:
                     np.testing.assert_array_equal(actual, previous)
                 previous = actual.copy()
+            worker.unregister(handles)
             deployment["batch"].close()
             return dict(attention=actual)
 
