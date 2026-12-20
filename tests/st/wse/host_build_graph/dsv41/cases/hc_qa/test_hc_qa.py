@@ -54,6 +54,7 @@ def test_hc_qa(request, case, tmp_path, native_profile, st_platform, st_device_i
         config = CallConfig()
         config.enable_chip_swimlane = requested_chip_level(request)
         all_values = {}
+        samples = []
         checks = set()
 
         def run(inputs):
@@ -81,6 +82,7 @@ def test_hc_qa(request, case, tmp_path, native_profile, st_platform, st_device_i
                     for name, owners in values.items():
                         for rank, value in owners.items():
                             assert np.array_equal(value, all_values[name][rank])
+                samples.append(values)
                 all_values.update(values)
             return all_values
 
@@ -88,9 +90,11 @@ def test_hc_qa(request, case, tmp_path, native_profile, st_platform, st_device_i
             checks.add(final_check)
 
         application.example(case, run, compare)
-        for check in checks:
-            errors, count = application.final_checks[check](case, all_values)
-            assert count > 0 and not errors, "\n".join(errors)
+        assert len(samples) == 2 and checks == {"hc_qa_precision", "mx_panels"}
+        for sample in samples:
+            for check in sorted(checks):
+                errors, count = application.final_checks[check](case, sample)
+                assert count > 0 and not errors, "\n".join(errors)
         (tmp_path / "validation.json").write_text(
             json.dumps(dict(case=case, repetitions=2, checks=sorted(checks)), indent=2)
         )

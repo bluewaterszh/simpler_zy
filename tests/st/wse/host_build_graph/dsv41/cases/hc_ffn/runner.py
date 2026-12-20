@@ -74,6 +74,10 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
         compiled = program.build(platform, build_dir=work / "build", pto_isa_root=None)
         worker.init()
 
+        def validate(inputs, outputs):
+            errors, count = golden.check_precision(case, inputs, outputs)
+            assert count > 0 and not errors, "\n".join(errors)
+
         def run(inputs, owners, replay=False, expected_traffic=None):
             deployment = program.prepare(worker, inputs, device_ids=device_ids, owners=owners)
             config = CallConfig()
@@ -97,6 +101,8 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
                         worker.unregister(registration)
                     assert audit(deployment, calls)["shared_payload_bytes"] == (expected_traffic or {})
                     current = _outputs(worker, deployment)
+                    if replay and prior is None:
+                        validate(inputs, current)
                     if prior is not None:
                         for name, value in current.items():
                             np.testing.assert_array_equal(value, prior[name])
@@ -123,8 +129,7 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
                 value = (inputs[name].astype("<u4") << 16).view("<f4")
                 run_inputs[name] = ((value * np.float32(amplitude)).view("<u4") >> 16).astype("<u2")
             outputs, deployment = run(run_inputs, owners, amplitude == 1.0)
-            errors, _ = golden.check_precision(case, run_inputs, outputs)
-            assert not errors, "\n".join(errors)
+            validate(run_inputs, outputs)
         # Reconsume the changed activation shards on independent, sparse Cores.
         retained = deployment["cleanup"].pop_all()
         resident = dict(run_inputs)
@@ -139,6 +144,7 @@ def run_case(case, work, *, platform="wsesim", chip_level=0, device_ids=(0, 1, 2
             offset += size
         remapped = tuple(4 * ((rank // 4) * 7 % 30) + rank % 4 for rank in range(80))
         repeated, _ = run(resident, remapped, expected_traffic=traffic)
+        validate(run_inputs, repeated)
         for name, actual in repeated.items():
             np.testing.assert_array_equal(actual, outputs[name])
         retained.close()
