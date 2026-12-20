@@ -10,6 +10,7 @@
 """Lifetime of an L2 input generation and its eight transferable result frames."""
 
 import json
+import weakref
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 
@@ -317,6 +318,27 @@ class SelectionLease:
     accepted: Acceptance
     cleanup: ExitStack
     state: str = "ready"
+    reader: object = None
+
+    def require_reader(self, batch, devices, pool):
+        """Only the receiving layer may consume this loan during its active batch."""
+        edge = self.storage.stages["scan_attention"]
+        terms = self.accepted.terminals
+        if (
+            self.state != "reading"
+            or self.reader is None
+            or self.reader.batch is not batch
+            or self.reader.worker is not batch.worker
+            or terms.worker is not batch.worker
+            or terms.devices != devices
+            or self.reader.device_ids != devices
+            or edge.exported is not self
+            or edge.receipt is not self.accepted
+            or pool is not self.storage.outputs["main_cache"]["pool"]
+        ):
+            raise ValueError("attention requires the active L2 selection lease")
+        terms.verify(self.storage, edge)
+        return terms, tuple(edge.scan.frames[t, 0].count for t in range(8))
 
     def verify(self, worker, native):
         terms = self.accepted.terminals
@@ -380,6 +402,7 @@ def resident_outputs(binding, *, acceptance):
     edge.held.roots.replaceable = False
     lease.cleanup.callback(sources.reader.pop_all().close)
     lease.cleanup.callback(edge.scan.terminals.pop_all().close)
+    edge.held.roots.record = weakref.ref(lease)
     edge.exported = lease
     return native
 
@@ -398,11 +421,14 @@ def borrow_selection(binding, native):
     if terms.devices != binding.device_ids:
         raise ValueError("L2 lease belongs to another physical placement")
     lease.state = "reading"
+    lease.reader = binding
     try:
         terms.stages[-1].wait(timeout=1200)
         yield terms
     except BaseException:
         lease.state = "quarantined" if binding.calls.quarantined else "ready"
         raise
+    finally:
+        lease.reader = None
     lease.state = "ready"
     lease.release()

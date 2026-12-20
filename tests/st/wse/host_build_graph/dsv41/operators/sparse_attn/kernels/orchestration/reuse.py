@@ -109,6 +109,7 @@ class Selection:
     roots: tuple = ()
     endpoints: dict | None = None
     visible: tuple = ()
+    lease: object = None
 
 
 def _selection(batch, inputs, devices, table, slots):
@@ -128,7 +129,18 @@ def _selection(batch, inputs, devices, table, slots):
         counts = tuple(inputs["selection_counts"])
         if len(counts) != 8 or any(type(n) is not int or not 0 <= n < SELECTION for n in counts):
             raise ValueError("invalid source Scan geometry")
-        return Selection(TOKEN_ROOT, counts, roots=tuple(roots))
+        lease = inputs.get("selection_lease")
+        if lease is None or storage.publication(batch.worker, roots[0].address.base) is not lease:
+            raise ValueError("resident Scan roots require their accepted selection lease")
+        terms, actual = lease.require_reader(batch, devices, inputs["pool"])
+        if (
+            counts != actual
+            or any(a is not b for a, b in zip(roots, terms.roots, strict=True))
+            or terms.homes != tuple(inputs.get("pool_binding", ()))
+            or terms.page_bytes != table.tobytes()
+        ):
+            raise ValueError("resident Scan roots differ from the published image")
+        return Selection(TOKEN_ROOT, counts, roots=tuple(roots), lease=lease)
 
     if selected is not None and set(selected) == set(_keys()):
         _local_endpoints(batch.worker, devices, inputs, selected, HEADER_BYTES, "selection_fa")
@@ -190,6 +202,7 @@ class Source:
     published: bool = False
     revision: int = 0
     signature: tuple = ()
+    lease: object = None
 
     def attach(self, binding):
         binding.update(
@@ -205,6 +218,7 @@ class Source:
             binding["worker"],
             binding["batch"],
             binding["device_ids"],
+            self.lease,
             tuple(binding.output_endpoints),
             tuple(tuple(row.items()) for row in binding["endpoints"].values()),
             tuple(storage.arguments(task) for task in binding["tasks"]),
@@ -213,12 +227,13 @@ class Source:
     def validate(self, binding):
         if self.upload is not None or not self.published or self.signature != self._signature(binding):
             raise ValueError("attention needs its original published pool, placement and operands")
-        if self.generation is not None:
-            self.generation.require(self.worker, self.revision)
-            if self.region not in self.generation.regions and not any(
-                r.starts == self.region.starts and r.size == self.region.size for r in self.generation.regions
-            ):
-                raise ValueError("attention pool generation does not own the four home views")
+        if self.lease is not None:
+            self.lease.require_reader(self.batch, self.devices, self.producer)
+        self.generation.require(self.worker, self.revision)
+        if self.region not in self.generation.regions and not any(
+            r.starts == self.region.starts and r.size == self.region.size for r in self.generation.regions
+        ):
+            raise ValueError("attention pool generation does not own the four home views")
         pool = self.producer
         if pool is not None and (
             pool["worker"] is not self.worker
@@ -257,12 +272,8 @@ def _pool(batch, inputs, devices, memories):
         slots = shape[0]
         generation = pool["generation"]
         generation.require(batch.worker, generation.revision, batch=batch)
-        if generation.staged is None:
-            generation.retain(batch.worker, batch)
     elif supplied is not None:
-        if "selection_sources" not in inputs or len(supplied) != 4:
-            raise ValueError("a resident pool requires its completed Scan roots")
-        start, slots = supplied[0].byte_offset, inputs["pool_slots"]
+        raise ValueError("a resident pool requires its producer's current generation")
     else:
         data = np.asarray(pool)
         if data.dtype != np.uint8 or data.ndim != 2 or data.shape[1] != 320:
@@ -280,7 +291,7 @@ def _pool(batch, inputs, devices, memories):
         and tuple(pool["home_tensors"]) != homes
     ):
         raise ValueError("pool views must name one payload on every home")
-    if producer is None and supplied is None:
+    if producer is None:
         storage.preflight(batch.worker, (region,))
         generation = storage.Image(batch.worker, (), batch=batch, deferred=region)
         upload = reserve_pool(batch, generation, bases[0], data)
@@ -497,6 +508,12 @@ def _inputs(batch, inputs, devices, memories):
     if "page_bindings" in inputs and inputs["page_count"] != len(table):
         raise ValueError("resident page table differs from its declared extent")
     sel = _selection(batch, inputs, devices, table, slots)
+    source.lease = sel.lease
+    if source.producer is not None and source.generation.staged is None:
+        # The L2 loan ends at the L3 wait. L3's output batch can live past
+        # that point without retaining the completed L2 pool or Scan roots.
+        owner = sel.lease.cleanup if sel.lease is not None else batch
+        source.generation.retain(batch.worker, owner)
     return source, slots, sink, table, sel
 
 

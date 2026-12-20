@@ -26,6 +26,7 @@ from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import (
     quarantined,
     submit,
 )
+from tests.st.wse.host_build_graph.dsv41.layers.l0_swa import program as swa
 from tests.st.wse.host_build_graph.dsv41.layers.l0_swa.program import Binding
 from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full import program
 from tests.st.wse.host_build_graph.dsv41.layers.retirement import Calls, deployment
@@ -259,3 +260,55 @@ def test_edge_retirement(tmp_path, outcome):
                 retire.assert_called_once_with(registration)
                 assert set(frames).isdisjoint(worker._fixed_allocations)
                 assert not quarantined(worker)
+
+
+@pytest.mark.parametrize(
+    "outcome", ["compile", "submit-confirmed", "wait-confirmed", "wait-unconfirmed", "timeout-success"]
+)
+def test_swa_public_retirement(tmp_path, outcome):
+    with Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0], num_sub_workers=0) as worker:
+        worker.init()
+        memory = worker.device_memory(worker_id=0)
+        registration = object()
+        result = Completion(outcome)
+        observed = []
+
+        def prepare(owner, _inputs):
+            with SramBinding(worker) as batch:
+                owner.batch = batch
+                owner.bindings = Mock()
+                owner.bindings.arguments.return_value = ()
+                stack = ExitStack()
+                batch.callback(stack.close)
+                observed.append(_frame(memory, stack).identity)
+
+        descriptor = swa.build(build_dir=tmp_path)
+        with (
+            patch.object(swa, "_prepare_graph", prepare),
+            patch.object(
+                swa, "compile", return_value=object(), side_effect=result.error if outcome == "compile" else None
+            ),
+            patch.object(swa, "output_bindings"),
+            patch.object(worker, "register", return_value=registration) as register,
+            patch.object(worker, "unregister") as retire,
+            patch.object(worker, "submit", result.submit),
+        ):
+            if outcome.endswith("success"):
+                owner = swa.deploy(worker, {}, built=descriptor, device_ids=(0,))
+                assert owner.completion is result and result.waits == [1200, None]
+                owner.batch.close()
+            else:
+                with pytest.raises(ValueError, match="original execution") as caught:
+                    swa.deploy(worker, {}, built=descriptor, device_ids=(0,))
+                assert caught.value is result.error
+            assert len(observed) == 1
+            if outcome.endswith("unconfirmed"):
+                assert quarantined(worker) and observed[0] in worker._fixed_allocations
+                retire.assert_not_called()
+            else:
+                assert observed[0] not in worker._fixed_allocations and not quarantined(worker)
+                if outcome == "compile":
+                    register.assert_not_called()
+                    retire.assert_not_called()
+                else:
+                    retire.assert_called_once_with(registration)

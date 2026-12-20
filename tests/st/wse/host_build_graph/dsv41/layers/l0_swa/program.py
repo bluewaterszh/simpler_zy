@@ -27,7 +27,7 @@ from ...operators.mla_prolog import program as mla_program
 from ...operators.sparse_attn import program as attention
 from ...operators.wo_input import program as input_program
 from ...operators.wo_projection import program as projection_program
-from ..retirement import Calls
+from ..retirement import Calls, deployment
 from ..sources import ENGRAM_LAYERS
 from .kernels.orchestration import deploy as binding_api
 from .kernels.orchestration.deploy import (
@@ -497,9 +497,10 @@ def stage_config(binding, name):
 
 def _submit(binding, callable_, name=None):
     handle = binding.worker.register(callable_)
+    # Registration follows preparation. The public deployment owns rollback through batch.close().
     binding.calls.keep(handle)
     run = launch(binding.worker, handle, binding, stage_config(binding, name))
-    return complete(binding, run, registrations=(handle,))
+    return complete(binding, run, registrations=(handle,), retry_timeout=True)
 
 
 def _validate_attention_residual(binding, inputs, outputs, attention_frames):
@@ -578,7 +579,8 @@ def deploy(
         stage_offsets=stage_offsets,
         stage_placements=stage_placements,
     )
-    _prepare_graph(binding, values)
-    _submit(binding, compile(descriptor, binding.bindings, binding.stages))
-    output_bindings(binding)
-    return binding
+    with deployment(binding):
+        _prepare_graph(binding, values)
+        _submit(binding, compile(descriptor, binding.bindings, binding.stages))
+        output_bindings(binding)
+        return binding

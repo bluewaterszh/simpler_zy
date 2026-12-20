@@ -41,8 +41,11 @@ def predecessor(worker, inputs, device_ids):
 def selection(incoming, source):
     if source is None:
         return dict(pool=incoming["pool"], table=incoming["table"], ids=incoming["ids"])
-    scan = incoming["resident"]["storage"].stages["scan_attention"].scan
+    resident = incoming["resident"]
+    scan = resident["storage"].stages["scan_attention"].scan
     return dict(
+        pool=resident["storage"].outputs["main_cache"]["pool"],
+        selection_lease=resident["lease"],
         pool_binding=source.homes,
         pool_slots=source.shape[0],
         selection_sources=source.roots,
