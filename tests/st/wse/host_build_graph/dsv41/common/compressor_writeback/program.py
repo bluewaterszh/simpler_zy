@@ -118,6 +118,9 @@ def launch(plan, *, config=None):
 
     cache.begin()
     try:
+        for image in plan.images:
+            image.retain(plan.batch.worker, plan.readers)
+            image.require(plan.batch.worker, 0)
         run = plan.batch.launch(plan.batch.worker, root)
         cache.submitted(run)
         try:
@@ -125,6 +128,7 @@ def launch(plan, *, config=None):
         except TimeoutError:
             run.wait()
         cache.finish(run)
+        plan.readers.close()
     except BaseException as error:
         try:
             plan.batch.close()

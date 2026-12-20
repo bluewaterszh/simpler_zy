@@ -9,6 +9,9 @@
 
 """Unchanged source whole-case precision with real native producer consumers."""
 
+import os
+import uuid
+
 import pytest
 
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
@@ -27,6 +30,32 @@ pytestmark = [
 @pytest.mark.parametrize("case", cases)
 def test_whole_case(request, case, tmp_path, st_device_ids):
     run_case(case, tmp_path / case, chip_level=requested_chip_level(request), device_ids=st_device_ids)
+
+
+@pytest.mark.parametrize("placement", ("swap", "scatter"))
+def test_scan_writeback_placement(request, tmp_path, st_device_ids, monkeypatch, placement):
+    monkeypatch.setenv("SIMPLER_WSE_CAPTURE_SYNC", "1")
+    if "SIMPLER_WSE_MEMORY_CAPTURE_ID" not in os.environ:
+        monkeypatch.setenv("SIMPLER_WSE_MEMORY_CAPTURE_ID", uuid.uuid4().hex)
+    devices = tuple(st_device_ids[i] for i in (2, 0, 3, 1))
+    if placement == "swap":
+        owners = [1, 0, *range(2, 120)]
+    else:
+        owners = [30 * child + (29 - 7 * core + child) % 30 for child in range(4) for core in range(30)]
+    verdict = run_case(
+        "scan_top512",
+        tmp_path / placement,
+        chip_level=requested_chip_level(request),
+        device_ids=devices,
+        scope_owners=owners,
+    )
+    update, scan = verdict["records"]
+    assert update["replicas"] == owners[:8]
+    assert update["writeback"]["kernel"] == (132 if placement == "swap" else 62)
+    assert update["writeback"]["record_tables"] == (7 if placement == "swap" else 8)
+    assert update["writeback"]["destination_bytes"] == 8 * 4 * 136
+    assert scan["retrieval"]["actual_cache_endpoints"] == 2 * 120
+    assert verdict["sync"]["status"] == "complete"
 
 
 def test_c2_writeback_probe_targets_remapped_physical_owner(request, tmp_path, st_device_ids):

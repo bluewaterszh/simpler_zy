@@ -270,12 +270,20 @@ def _arg_list(frames, fields, cores, members, owner, rows, mode, inputs, pages, 
             args.add_tensor(frame.tensor(), TensorArgType.INOUT)
             args.add_tensor(fields[r, "x"].tensor(shapes=(128, 64), dtype=DataType.BFLOAT16), TensorArgType.INPUT)
         if pages is not None:
-            for r, core in enumerate(cores):
+            by_site = {site: replica for replica, site in pages["split_k"]["owner_placement"].items()}
+            for core in cores:
+                replica = by_site.get((0, core))
                 for name in ("split_k", "split_s", "combined_k"):
                     value = pages[name]
-                    if value["owner_placement"][r] != (0, core):
+                    view = value["pending"].get(replica)
+                    if (
+                        view is None
+                        or value["owner_placement"][replica] != (0, core)
+                        or (view.child, view.core) != (0, core)
+                        or view.tensor != value["tensors"][replica]
+                    ):
                         raise ValueError("K in-place replica must reside on its receiving Core")
-                    args.add_tensor(value["pending"][r].tensor, TensorArgType.INOUT)
+                    args.add_tensor(view.tensor, TensorArgType.INOUT)
         scalars = (
             8,
             rows,

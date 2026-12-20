@@ -15,6 +15,8 @@ import struct
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from simpler.task_interface import TensorArgType
+
 from simpler_setup.tools.wse.barrier_records import associate, endpoint, read_records
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 from tests.st.wse.host_build_graph.dsv41.cases.common.dispatch_counts import (
@@ -70,15 +72,42 @@ def _validate_targets(plan, probe, blocks, scope):
         assert target == tuple(expected), "cache row does not match the independent page maps"
 
 
-def _check_probe(plan, stage, probe):
+def _check_writer(plan, tensors, first, site, replica):
+    child, core = site
+    for i, name in enumerate(("split_k", "split_s", "combined_k")):
+        field = tensors[first + i]
+        root = plan.tasks[child].tensor(field["window"])
+        target = plan.cache.index[name]["tensors"][replica]
+        assert field["window"] == core and root.buffer.identity == target.buffer.identity, "wrong cache writer Core"
+        assert root.byte_offset + field["offset"] == target.byte_offset, "wrong cache writer offset"
+        assert field["tag"] == TensorArgType.INOUT.value
+        assert field["dtype"] == int(target.dtype)
+        assert tuple(field["shapes"]) == tuple(target.shapes) and tuple(field["strides"]) == tuple(target.strides)
+
+
+def _check_probe(plan, stage, probe, batch):
     worker = plan.batch.worker
     _table(worker, probe.directory, probe.targets[-1])
+    tables = {(probe.directory.address.base, 32 * 40)}
     records = stage.outputs["records"]
+    by_site = {site: rank for rank, site in plan.cache.index["split_k"]["owner_placement"].items()}
+    prefix = "next_" if batch else ""
+    key = plan.bindings.records[prefix + "key"][0]
+    assert key["scalars"][6] == int(bool(stage.targets))
+    assert len(key["tensors"]) == (40 if stage.targets else 16)
+    if plan.scan is not None:
+        assert bool(stage.targets) == (set(by_site) == {(0, i) for i in range(8)}), "wrong Scan cache writer"
     remote = []
     if stage.targets:
         assert not probe.writers and stage.targets == probe.targets
+        for rank, core in enumerate(stage.cores):
+            site = 0, core
+            _check_writer(plan, key["tensors"], 16 + 3 * rank, site, by_site[site])
+            if core != records.core:
+                remote.append(site)
+                _table(worker, stage.fields[rank, "record_peer"], (records,))
     else:
-        assert len(probe.writers) == 8
+        assert len(probe.writers) == 8 and probe.writers.keys() == by_site.keys()
         for site, src in probe.writers.items():
             assert (src.child, src.core) == site
             if site == (records.child, records.core):
@@ -86,6 +115,9 @@ def _check_probe(plan, stage, probe):
             else:
                 remote.append(site)
                 _table(worker, src, (records,))
+                tables.add((src.address.base, 40))
+    assert {(r.starts[0], r.size) for r in probe.image.regions} == tables, "missing or extra static cache table"
+    assert not any(image.readers for image in plan.images), "writeback reader held past the confirmed wait"
     for c, task in enumerate(probe.arguments):
         assert task.scalar_count() == 12 and task.scalar(0) == c
         assert tuple(task.scalar(i + 1) for i in range(4)) == plan.cache.devices
@@ -95,6 +127,16 @@ def _check_probe(plan, stage, probe):
         assert task.scalar(10) == sum(1 << k for child, k in probe.writers if child == c and (child, k) not in remote)
         assert task.scalar(11) == (probe.result.core if probe.result.child == c else 30)
         assert task.tensor_count() == 4 * int(task.scalar(9)).bit_count() + 2 * int(task.scalar(11) != 30)
+        tensors = plan.bindings.records[prefix + "probe"][c]["tensors"]
+        slot = 0
+        for core in range(30):
+            if task.scalar(9) & (1 << core):
+                _check_writer(plan, tensors, slot + 1, (c, core), by_site[c, core])
+                slot += 4
+            if core == task.scalar(11):
+                slot += 2
+        assert slot == len(tensors)
+    return len(remote)
 
 
 def _handoff(plan, stage, batch, ledger):
@@ -139,7 +181,7 @@ def records(plan, scope, blocks, probe_owner):
     observations = []
     for batch, (stage, probe) in enumerate(zip(plan.keys, plan.probes, strict=True)):
         _validate_targets(plan, probe, blocks, scope)
-        _check_probe(plan, stage, probe)
+        record_tables = _check_probe(plan, stage, probe, batch)
         sources = _handoff(plan, stage, batch, ledger)
         ep = probe.result
         child, core = divmod(scope[probe_owner], 30)
@@ -160,12 +202,13 @@ def records(plan, scope, blocks, probe_owner):
                 probe=dict(owner=scope[probe_owner], device=ep.device_id, core=ep.core),
                 traffic=track_transfers(records=(origin,), **fields),
                 writeback=dict(
+                    kernel=132 if stage.targets else 62,
                     remote_replicas=remote,
                     destination_segments=sum(len(t) for t in probe.targets),
                     destination_bytes=sum(e.nbytes for t in probe.targets for e in t),
                     probe_reads=len(probe.targets[-1]),
                     probe_bytes=ep.nbytes,
-                    record_tables=sum(e.nbytes == 40 for e in probe.writers.values()),
+                    record_tables=record_tables,
                 ),
             )
         )
@@ -265,7 +308,10 @@ def _sync(path, plan, lookup):
             assert lookup[item["device_id"], str(item["task_id"])][0] == kernel
         observed[kernel, group] += 1
     batches = len(plan.keys)
-    expected = {(62, 4): (2 if plan.scan else 3) * batches, (132, 0): (5 if plan.scan else 3) * batches}
+    expected = {
+        (62, 4): sum(2 if stage.targets else 3 for stage in plan.keys),
+        (132, 0): sum(5 if stage.targets else 3 for stage in plan.keys),
+    }
     if plan.compressor is not None:
         k = 60 if plan.keys[0].rows == 8 else 61
         expected[k, 3] = (3 if k == 60 else 4) * batches

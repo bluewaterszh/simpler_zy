@@ -28,8 +28,8 @@ By default Scan uses owners 0–7 on child 0. The other cases use owners
 This standalone caller fixes K inputs at Cores 0–7 on child 0 for observation.
 The caller may supply a permutation of all 120 physical owners as
 `scope_owners`. Index replicas and every reader use the Device child
-and Core given by `divmod(scope_owners[block], 30)`. The 15 stripes of
-a Scan token must stay on one Device. The Compressor orders its 80
+and Core given by `divmod(scope_owners[block], 30)`. With Scan, the
+permutation must preserve each Device boundary. The Compressor orders its 80
 physical owners into 80 dense slots, distributed round-robin over four
 Devices. Four pool producers share the eight prefix sites on child 0. K preserves the first eight logical shards and runs its local
 SUM on child 0. Each source binding retains the actual producer address.
@@ -40,10 +40,16 @@ receive K records from another Device through directly visible SRAM. The test ch
 actual K64 inputs, the probe's live source ranges and the full reference.
 The distributed path calls the shared K record writer inside K62. It delivers each
 68-byte source once per receiver to the two local formats and drains before the probe.
-When K132 already owns all eight local targets, K62 only probes them. Each probe
-observes eight ordered groups of four spans with widths 64, 4, 64 and 4 bytes.
-The optional Scan consumes the same initialized pages, K132 updates and actual
-Q and Weight projection results in the same invocation.
+When the eight replica sites match the K132 Cores, each K132 writer binds the
+replica at its physical Core, even if the logical order differs. K62 only probes
+them. If a replica lies outside those Cores, K62 writes all eight replicas and
+synchronizes before probing. Each probe observes eight ordered groups of four
+spans with widths 64, 4, 64 and 4 bytes. The optional Scan waits for both the
+probe and the Q and Weight projections in the same invocation.
+
+Each probe's directory and its remote record tables remain protected through
+completion. Replacing even one byte of either table after completion invalidates
+the prepared invocation before replay.
 
 ## Outputs
 

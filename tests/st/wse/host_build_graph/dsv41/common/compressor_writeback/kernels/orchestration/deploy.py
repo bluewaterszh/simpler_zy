@@ -9,7 +9,8 @@
 
 """Compose compression, K projection, cache replication, probes and optional scoring in one batch."""
 
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 
 import numpy as np
@@ -20,7 +21,8 @@ from .....operators.c2_compressor.kernels.orchestration import deploy as c2
 from .....operators.k.kernels.orchestration import deploy as key
 from .....operators.retrieval.kernels.orchestration import deploy as retrieval
 from .....operators.retrieval.kernels.orchestration.layout import partition
-from .... import host_binding, indexer_qw
+from .... import fixed_global_regions as storage
+from .... import host_binding, indexer_qw, indexer_runtime
 from ....deployment import LI_GROUPS, allocate_frames, require_die
 from ....index_cache_binding import index_target_spans
 from ....orchestration.native_arguments import NativeBindings
@@ -38,6 +40,7 @@ class Probe:
     directory: Endpoint
     result: Endpoint
     arguments: tuple
+    image: storage.Image
 
 
 def _address(batch, memories, devices, site, size):
@@ -66,6 +69,7 @@ def _probe(batch, memories, cache, producer, start, site):
     records = producer.outputs["records"]
     area = _address(batch, memories, devices, site, 32 * 40 + 16 * 68)
     directory = area.slice(0, 32 * 40)
+    tables = [directory]
     result = area.slice(32 * 40, 16 * 68)
     batch.runtime_write(_view(batch, result))
     prepare_sram_peers(
@@ -91,6 +95,7 @@ def _probe(batch, memories, cache, producer, start, site):
                     source = records
                 else:
                     source = _address(batch, memories, devices, here, 40)
+                    tables.append(source)
                     prepare_sram_peers(
                         batch,
                         name="ordered K records",
@@ -117,7 +122,8 @@ def _probe(batch, memories, cache, producer, start, site):
         ):
             task.add_scalar(value)
         tasks.append(task)
-    return Probe(start, rows, spans, writers, directory, result, tuple(tasks))
+    image = indexer_runtime.read_image(batch, operands=tables)
+    return Probe(start, rows, spans, writers, directory, result, tuple(tasks), image)
 
 
 def _prepare_scan(batch, inputs, scope, cache):
@@ -157,6 +163,9 @@ def _prepare_scan(batch, inputs, scope, cache):
 
 def _keys(batch, inputs, cache, rows, members, owner, cores):
     stages = []
+    # K132 writes all eight replicas in place or K62 publishes the complete set before probing.
+    replicas = set(cache.index["split_k"]["owner_placement"].values())
+    in_place = rows == 4 and replicas == {(0, core) for core in cores}
     for data in inputs["batches"]:
         if rows == 8:
             values = {name: value for name, value in inputs["k"].items() if name != "x"}
@@ -168,7 +177,7 @@ def _keys(batch, inputs, cache, rows, members, owner, cores):
             values["x"] = indexer_qw.bf16(inputs["latent"])
         else:
             values["prefix_rows"] = rows
-        if "query" in inputs:
+        if in_place:
             values["index_cache"] = cache.index
         start = data["start"] // (8 // rows)
         values.update(start=start, kernel_id=132, group_id=0, k_members=members, k_owner=owner, observe_input=True)
@@ -255,10 +264,24 @@ class Binding:
     handle: object = None
     registration: object = None
     completion: object = None
+    images: tuple = field(init=False)
+    readers: ExitStack = field(init=False, default_factory=ExitStack)
+
+    def __post_init__(self):
+        self.images = self._inputs()
+        self.batch.callback(self.readers.close)
+
+    def _inputs(self):
+        projected = () if self.projection is None else (self.projection.image, self.projection.delivery.image)
+        return tuple(stage.image for stage in (*self.keys, *self.probes)) + projected
 
     def validate(self):
         if self.handle is not self.registration or self.completion is not self.cache.run:
             raise ValueError("cache registration or completion no longer belongs to this invocation")
+        if self.images != self._inputs():
+            raise ValueError("cache writeback inputs changed after preparation")
+        for probe in self.probes:
+            probe.image.require(self.batch.worker, 0)
         devices = self.cache.devices
         self.bindings.require_live(self.batch, self.tasks)
         self.cache.validate()
