@@ -384,7 +384,7 @@ def resident_outputs(binding, *, acceptance):
 
 @contextmanager
 def borrow_selection(binding, native):
-    """Keep an independent reader until its actual Fetch and FA have both drained."""
+    """Keep the selection reader until paged attention and the receiving layer have drained."""
     if native is None:
         yield None
         return

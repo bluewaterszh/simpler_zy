@@ -19,13 +19,13 @@ from unittest.mock import patch
 
 import numpy as np
 from simpler.orchestrator import Orchestrator
+from simpler.task_interface import TensorArgType
 
 from ...common.deployment import EXPERT_UP, FA_GROUPS, LI_GROUPS
 from ...common.fixed_global_regions import native_span
 from ...common.host_binding import same_span, tensor_endpoint
 from ...operators.ffn import program as ffn_program
 from ...operators.gate import program as gate_program
-from ...operators.sparse_attn.kernels.orchestration.layout import FIELDS
 from ..ffn import audit as ffn_audit
 from ..gate import audit as gate_audit
 from ..hc_ffn import audit as hc_audit
@@ -37,13 +37,13 @@ from .resource_audit import check_lifetimes
 
 
 def deploy_checked(deploy, worker, inputs, *, edge_placement=None, **kwargs):
-    """Check the actual grouped front and tail calls after their final reader."""
+    """Check each actual root submission against all its bound stages."""
     submit = Orchestrator.submit_next_level_group
     calls = []
 
     @wraps(submit)
     def observe(orch, handle, args, config, *, workers, **options):
-        if config.output_prefix.endswith(("-front", "-layer", "-output_ffn")):
+        if config.output_prefix.endswith("-layer"):
             assert list(workers) == list(range(4)) and len(args) == 4
             calls.append((config.output_prefix, tuple(args)))
         return submit(orch, handle, args, config, workers=workers, **options)
@@ -51,51 +51,68 @@ def deploy_checked(deploy, worker, inputs, *, edge_placement=None, **kwargs):
     with patch.object(Orchestrator, "submit_next_level_group", observe):
         binding = deploy(worker, inputs, **kwargs)
     layers = list(binding.layers.values()) if hasattr(binding, "layers") else [binding]
-    assert len(calls) == sum(1 if "scan_attention" in layer.stages else 2 for layer in layers)
-    captured = iter(calls)
-    for layer in layers:
-        first, front = next(captured)
-        if "scan_attention" in layer.stages:
-            assert first == layer.capture_prefix + "-layer"
-            _audit_layer(layer, front, front, edge=front, inputs=inputs, edge_placement=edge_placement)
-        else:
-            assert first == layer.capture_prefix + "-front"
-            last, tail = next(captured)
-            assert last == layer.capture_prefix + "-output_ffn"
-            _audit_layer(layer, front, tail, edge=None, inputs=inputs, edge_placement=None)
+    assert len(calls) == len(layers)
+    for layer, (prefix, args) in zip(layers, calls, strict=True):
+        assert prefix == layer.capture_prefix + "-layer"
+        values = inputs[layer.layer_contract["dsv41_layer"]] if hasattr(binding, "layers") else inputs
+        _audit_layer(layer, args, inputs=values, edge_placement=edge_placement)
     return binding
 
 
-def _audit_layer(binding, front_calls, tail_calls, *, edge, inputs, edge_placement):
+def _audit_paged(binding, roots):
+    """Compare all 80 real Q inputs and every window reader with its local MLA producer."""
+    from .scan_attention import _check_abi  # noqa: PLC0415
+
+    stages = binding.stages
+    front, fa = stages["front"], stages["attention"]
+    calls = fa["tasks"]
+    tag = TensorArgType
+    tags = [[tag.INOUT, tag.INPUT, tag.INPUT, tag.INPUT] * 20 + [tag.INPUT] for _ in range(4)]
+    _check_abi(binding, roots, "attention", calls, tags, [19] * 4)
+    for child, (task, root) in enumerate(zip(calls, roots, strict=True)):
+        assert root.tensor_count() == 121 and not root.scalar_count()
+        writable = child == 0 and "c1_compress" in binding.bindings.records
+        assert root.tensor(120) == task.tensor(80)
+        assert root.tag(120) == (tag.INOUT if writable else tag.INPUT)
+        assert [root.tag(i) for i in range(120)] == [tag.INOUT] * 30 + [tag.INPUT] * 90
+        assert task.scalar(0) == child and task.scalar(1) == 2
+        assert [task.scalar(i) for i in range(2, 6)] == list(binding.device_ids)
+        for local in range(20):
+            core = (task.scalar(6 + child * 3 + local // 12) >> (5 * (local % 12))) & 31
+            assert core == fa["cores"][child][local]
+            owner = child * 30 + core
+            group = FA_GROUPS[4 * child + local // 5]
+            assert owner in group
+            for n, name in enumerate(("query", "window"), 1):
+                if n == 2 and local % 5:
+                    continue
+                source = front.outputs[name][owner]
+                assert (source.child, source.core, source.device_id) == (child, core, binding.device_ids[child])
+                assert native_span(task.tensor(4 * local + n)) == (source.address.base, source.nbytes)
+    return fa
+
+
+def _audit_layer(binding, roots, *, inputs, edge_placement):
     stages = binding.stages
     front = stages["front"]
-    mla_audit.audit(front, front_calls, records=binding.bindings.records.get("front"))
+    mla_audit.audit(front, roots, records=binding.bindings.records.get("front"))
     mla_audit.verify_tables(front)
-    if edge is not None:
+    if "scan_attention" in stages:
         from .scan_attention import audit  # noqa: PLC0415
 
         attention = stages["attention"]
-        binding.scan_audit = audit(binding, edge, inputs, placement=edge_placement)
+        binding.scan_audit = audit(binding, roots, inputs, placement=edge_placement)
     else:
-        fetch = next(stages[key] for key in ("reuse", "indexed_attention", "c1_reuse_fa") if key in stages)
-        attention = fetch.attention
-        for child, task in enumerate(attention.task_args_by_device):
-            for local in range(20):
-                core = FA_GROUPS[4 * child + local // 5][local % 5] % 30
-                for name in ("query", "window"):
-                    source = front.outputs[name][30 * child + core]
-                    tensor = task.tensor(local * len(FIELDS) + FIELDS.index(name))
-                    assert (source.child, source.core, source.device_id) == (child, core, binding.device_ids[child])
-                    assert native_span(tensor) == (source.address.base, source.nbytes)
+        attention = _audit_paged(binding, roots)
     packed = stages["wo_input"]
     for ep, operand in zip(attention.output_endpoints, packed["attention"], strict=True):
         assert native_span(operand.tensor) == (ep.address.base, ep.nbytes)
         assert (operand.child, operand.core, operand.device) == (ep.child, ep.core, ep.device_id)
     records = binding.bindings.records
-    input_audit.audit(packed, tail_calls, records["wo_input"])
-    projection_audit.check(binding.worker, stages["wo_projection"], tail_calls, producer=packed, records=records["wo"])
+    input_audit.audit(packed, roots, records["wo_input"])
+    projection_audit.check(binding.worker, stages["wo_projection"], roots, producer=packed, records=records["wo"])
     for name, audit in (("hc_ffn", hc_audit), ("gate", gate_audit), ("ffn", ffn_audit)):
-        audit.audit(stages[name], tail_calls, records[name])
+        audit.audit(stages[name], roots, records[name])
 
 
 def verify_retained(specs):

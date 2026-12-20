@@ -39,13 +39,14 @@ def _projection_rows(active, heads):
     return query, kv
 
 
-def prepare_front(binding, inputs, *, scan_plan):
+def prepare_front(binding, inputs, *, scan_plan=None):
     """Bind the actual QA, normalized X and QR replicas before the cache producers."""
     active = [set() for _ in binding.device_ids]
-    for token in range(8):
-        for (child, core), rows in zip(scan_plan.sites[token], scan_plan.rows[token], strict=True):
-            if rows:
-                active[child].add(core)
+    if scan_plan is not None:
+        for token in range(8):
+            for (child, core), rows in zip(scan_plan.sites[token], scan_plan.rows[token], strict=True):
+                if rows:
+                    active[child].add(core)
     pack = binding.stage_placements.get("wo_input")
     query, kv = zip(
         *(_projection_rows(sites, set(pack[c][:16]) if pack else set()) for c, sites in enumerate(active)),
@@ -84,9 +85,9 @@ def prepare_tail(binding, inputs, front, attention):
         or front["batch"] is not binding.batch
         or attention["batch"] is not binding.batch
     ):
-        raise ValueError("the C2 output chain requires this batch's front and attention")
+        raise ValueError("the output chain requires this batch's front and attention")
     if len(attention.output_endpoints) != 16:
-        raise ValueError("the C2 output chain requires sixteen ordered FA roots")
+        raise ValueError("the output chain requires sixteen ordered FA roots")
     rows = tuple(row + tuple(range(20, 30)) for row in front["qr_cores"])
     prepare_output_ffn(
         binding,

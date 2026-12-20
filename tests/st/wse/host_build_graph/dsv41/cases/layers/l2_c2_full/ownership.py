@@ -9,6 +9,7 @@
 
 """Real fixed-writer and prior-publication controls, after a completed invocation."""
 
+from contextlib import ExitStack
 from copy import deepcopy
 from unittest.mock import patch
 from uuid import uuid4
@@ -181,12 +182,22 @@ def reject_bad_successor(binding, deploy, inputs, built, work, devices, config):
                 pytest.raises(ValueError, match="lease"),
             ):
                 attempt()
-        address = worker.device_memory(worker_id=0).get_base_addr(coreid=0) + 11 * _MIB
-        with (
-            reservation(worker, [region("protected L3 workspace", address, 128)]),
-            pytest.raises(ValueError, match="overlaps retained"),
-        ):
-            attempt()
+        # L3 now allocates each role dynamically. Protect the exact first destination
+        # while the allocator returns it, before storage.allocated checks the claim.
+        memory_type = type(worker.device_memory(worker_id=0))
+        allocate = memory_type.alloc_local
+        with ExitStack() as claims:
+
+            def protect(memory, *args, **kwargs):
+                addresses = allocate(memory, *args, **kwargs)
+                claims.enter_context(reservation(worker, [region("protected L3 workspace", addresses[0], 128)]))
+                return addresses
+
+            with (
+                patch.object(memory_type, "alloc_local", protect),
+                pytest.raises(ValueError, match="overlaps retained"),
+            ):
+                attempt()
     native["lease"].verify(worker, native)
 
 

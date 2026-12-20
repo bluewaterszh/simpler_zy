@@ -33,6 +33,8 @@ from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import (
     Endpoint,
 )
 
+from ...common.dispatch_counts import capture_counts
+from ...common.graph_dependencies import assert_front_branch_independence
 from ...common.layer_outputs import deploy_checked
 from . import application, golden
 
@@ -112,6 +114,7 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
             )
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
+        config.enable_dep_gen = True
         config.output_prefix = str(work / "capture")
         binding = deploy_checked(
             program.deploy,
@@ -123,6 +126,12 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
             pto_isa_root=None,
             device_ids=device_ids,
         )
+        path = work / "capture-layer"
+        counts = capture_counts(path)
+        assert (counts["runs"], counts["next_level"], counts["dispatches"]) == (1, 1, 4)
+        assert (counts["tasks"], counts["blocks"], counts["unclassified"]) == (64, 1360, 0)
+        graphs = [assert_front_branch_independence(doc) for doc in path.rglob("deps.json")]
+        assert len(graphs) == 4
         specs = fields(binding, expected)
         actual = collect(worker, binding, expected, specs=specs)
         checks = golden.check(actual, expected)
@@ -133,7 +142,9 @@ def run_case(case, work, *, chip_level=0, device_ids=(0, 1, 2, 3)):
             topology=topology,
             output_names=sorted(actual),
             runs=len(binding.runs),
-            source_schedule="native whole-run stage fences; not source single-graph equivalence",
+            source_schedule="one native L3 root after the independently accepted predecessor",
+            counts=counts,
+            graphs=graphs,
             capture_requested=bool(config.enable_chip_swimlane),
             chip_swimlane_level=int(config.enable_chip_swimlane),
         )

@@ -36,10 +36,12 @@ L2 run. A missing or rejected predecessor stops input preparation.
 For resident inputs the L2 exporter records the successful invocation,
 its final wait and its full accepted manifest. The reader verifies the
 single active lease and waits for that same completion before accessing
-child memory. It checks the eight complete root allocations against the
-fixed 11 MiB stage. Those allocations, all four original page copies and
-the shared pool remain reserved until the Fetch and attention group
-finishes. A confirmed failure before that point returns the lease to its
+child memory. The eight complete root allocations, all four original
+page copies and the shared pool remain reserved through the last reader.
+K134 reads the actual selected rows and shares only valid records with
+the second half. Each active role has its own dynamically allocated
+storage. A single grouped Run covers the private front, attention and
+output chain with 64 Tasks and 1360 Blocks across four Devices. A confirmed failure before that point returns the lease to its
 holder. Unconfirmed retirement keeps it isolated until Worker teardown.
 A busy or released lease cannot be borrowed again.
 
