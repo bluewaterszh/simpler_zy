@@ -362,6 +362,13 @@ def activate_batch(batch, images):
             image._readers[weakref.ref(batch)] += 1
 
 
+def hold_static(batch, name, operands):
+    """Keep a batch's own initial bytes and peer directories stable through its last replay."""
+    image = Image(batch.worker, (region(name, v.address, v.nbytes) for v in operands), batch=batch)
+    activate_batch(batch, (image,))
+    return image
+
+
 def begin_writes(worker, writes, *, permit=None, update=None):
     """Check every reader first. Keep the authorized updater indexed until its fence."""
     writes = tuple(writes)

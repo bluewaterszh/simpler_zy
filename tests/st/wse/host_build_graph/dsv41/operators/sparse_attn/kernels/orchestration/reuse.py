@@ -199,6 +199,7 @@ class Source:
     next_offset: int
     operands: list
     endpoints: dict
+    initialized: list
     published: bool = False
     revision: int = 0
     signature: tuple = ()
@@ -248,7 +249,7 @@ class Source:
             raise ValueError("attention changed its producer pool or revision")
 
 
-def _pool(batch, inputs, devices, memories):
+def _pool(batch, inputs, devices, memories, initialized):
     offset = inputs.get("global_offset", 0)
     if type(offset) is not int or offset < 0 or offset % 64:
         raise ValueError("attention GM offset must be a nonnegative aligned byte offset")
@@ -297,7 +298,7 @@ def _pool(batch, inputs, devices, memories):
         upload = reserve_pool(batch, generation, bases[0], data)
         storage.activate_batch(batch, (generation,))
     end = max(offset, (start + region.size + 63) // 64 * 64)
-    return Source(batch.worker, devices, batch, homes, region, producer, generation, upload, end, [], {})
+    return Source(batch.worker, devices, batch, homes, region, producer, generation, upload, end, [], {}, initialized)
 
 
 def _front_sources(batch, inputs, devices, table):
@@ -428,6 +429,7 @@ def _allocate(batch, source, cleanup, memories, site, data, dtype):
     address = allocation[0]
     view = batch.view(address.tensor(data.shape, dtype), child=child, core=core, address=address)
     batch.write(view, np.ascontiguousarray(data).tobytes())
+    source.initialized.append(view)
     source.operands.append(view)
     return view
 
@@ -487,12 +489,12 @@ def _selection_operand(batch, source, cleanup, memories, selection, inputs, key,
     return ep, _input(batch, source, ep, DataType.INT32, pending="selection_scan" in inputs)
 
 
-def _inputs(batch, inputs, devices, memories):
+def _inputs(batch, inputs, devices, memories, initialized):
     sink = np.asarray(inputs["sink"])
     if sink.dtype.kind != "f" or sink.size != 64:
         raise ValueError("attention requires one floating-point sink per head")
     sink = sink.astype("<f4").reshape(64)
-    source = _pool(batch, inputs, devices, memories)
+    source = _pool(batch, inputs, devices, memories, initialized)
     slots = source.homes[0].shapes[0]
     table = np.asarray(inputs["table"])
     if (
@@ -529,8 +531,8 @@ def _store_window(plan, extra, static, allocate, unused):
     return window.tensor
 
 
-def fields(batch, inputs, devices, cores, memories, workspace, *, fixed):
-    source, slots, sink, table, sel = _inputs(batch, inputs, devices, memories)
+def fields(batch, inputs, devices, cores, memories, workspace, initialized, *, fixed):
+    source, slots, sink, table, sel = _inputs(batch, inputs, devices, memories, initialized)
     plans, rows, sizes, roles = _plan(batch, inputs, devices, cores, sel, table, fixed)
     if "page_bindings" in inputs and source.producer is not None:
         readers = {key: 4 * plan["metadata"][3] for key, plan in plans.items() if plan["metadata"][3]}
@@ -560,6 +562,7 @@ def fields(batch, inputs, devices, cores, memories, workspace, *, fixed):
         def static(offset, data, dtype):
             view = field(offset, data.shape, dtype)
             batch.write(view, np.ascontiguousarray(data).tobytes())
+            initialized.append(view)
             return view
 
         def allocate(data, dtype):
@@ -571,7 +574,14 @@ def fields(batch, inputs, devices, cores, memories, workspace, *, fixed):
         valid = np.arange(128) < count if lane else plan["visible"] >= 0
         if not dynamic:
             static(end + SINK_BYTES, np.where(valid, 0.0, -np.inf).astype("<f4"), DataType.FLOAT32)
-        workspace(batch, field, np.ones(128, bool) if dynamic else valid, compact=compact, root=lane == plan["root"])
+        workspace(
+            batch,
+            field,
+            np.ones(128, bool) if dynamic else valid,
+            initialized,
+            compact=compact,
+            root=lane == plan["root"],
+        )
         if compact:
             plan["query"] = plan["query"].tensor
         else:
@@ -619,5 +629,6 @@ def fields(batch, inputs, devices, cores, memories, workspace, *, fixed):
         )
         directory = field(extra, (PAIR_BYTES,))
         prepare_sram_peers(batch, name=f"attention.reuse{key}", sources=(ids, paired), targets=(directory,))
+        initialized.append(directory)
         endpoints["directory"] = _endpoint(directory)
     return paged.PagedFields(rows, frames, cleanup, spaces, plans, roles, source.homes, source)

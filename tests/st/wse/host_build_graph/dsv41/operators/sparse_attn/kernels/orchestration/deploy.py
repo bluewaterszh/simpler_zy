@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
+from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
 from tests.st.wse.host_build_graph.dsv41.common.deployment import (
     allocate_frames,
     core_lists,
@@ -133,7 +134,9 @@ class Binding(dict):
         return self["outputs"]["attention"]
 
     def validate(self):
-        self["source"].validate(self)
+        self["image"].require(self["worker"], 0)
+        if "source" in self:
+            self["source"].validate(self)
 
 
 def _resident(batch, source, devices, child, owner, shape, dtype):
@@ -228,12 +231,14 @@ def _plan(batch, inputs, device_ids, cores):
     return plans, sizes, query, cache, sink
 
 
-def _workspace(batch, field, valid, *, compact, root):
+def _workspace(batch, field, valid, initialized, *, compact, root):
     if compact:
         for pe in range(4):
             start = QUERY + pe * 16384
             batch.runtime_write(field(start, (8192,)))
-            batch.zero(field(start + 8192, (8192,)))
+            padding = field(start + 8192, (8192,))
+            batch.zero(padding)
+            initialized.append(padding)
     batch.runtime_write(field(ALL_STATS, (KV_BLOCK - ALL_STATS,)))
     # Only decoded rows are overwritten. Static holes stay zero across replays.
     edges = [0, *(np.flatnonzero(valid[1:] != valid[:-1]) + 1).tolist(), 128]
@@ -243,12 +248,14 @@ def _workspace(batch, field, valid, *, compact, root):
             batch.runtime_write(segment)
         else:
             batch.zero(segment)
+            initialized.append(segment)
     if root:
         batch.runtime_write(field(GATHERED_O, (WORKSPACE_BYTES - GATHERED_O,)))
 
 
 def prepare(batch, inputs, *, device_ids, group_id, placement):
     _validate_group(group_id)
+    initialized = []
     cores = placement_rows(inputs.get("scope_owners"), placement)
     memories = require_die(batch.worker, device_ids)
     for child, memory in enumerate(memories):
@@ -263,15 +270,16 @@ def prepare(batch, inputs, *, device_ids, group_id, placement):
         if group_id != 2:
             raise ValueError("paged attention requires the complete die Group 2")
         if "scan" in inputs:
-            plan = paged.fields(batch, inputs, device_ids, cores, memories, _workspace)
+            plan = paged.fields(batch, inputs, device_ids, cores, memories, _workspace, initialized)
         else:
             fixed = placement is not None or inputs.get("scope_owners") is not None
-            plan = reuse.fields(batch, inputs, device_ids, cores, memories, _workspace, fixed=fixed)
+            plan = reuse.fields(batch, inputs, device_ids, cores, memories, _workspace, initialized, fixed=fixed)
         prepared = _package(plan.bindings, plan.workspaces, device_ids, plan.cores, group_id, paged=plan)
         binding = Binding(
             worker=batch.worker,
             batch=batch,
             cleanup=plan.cleanup,
+            image=storage.hold_static(batch, "paged attention", initialized),
             device_ids=device_ids,
             cores=plan.cores,
             allocations=plan.allocations,
@@ -298,6 +306,7 @@ def prepare(batch, inputs, *, device_ids, group_id, placement):
         def static(offset, data, dtype):
             view = field(offset, data.shape, dtype)
             batch.write(view, data.tobytes())
+            initialized.append(view)
             return view.tensor
 
         remote = w is not None and w.core != core
@@ -323,7 +332,7 @@ def prepare(batch, inputs, *, device_ids, group_id, placement):
             q_tensor = q.tensor
         valid = np.zeros(128, bool)
         valid[: len(positions)] = positions >= 0
-        _workspace(batch, field, valid, compact=q is not None, root=not lane)
+        _workspace(batch, field, valid, initialized, compact=q is not None, root=not lane)
         static(end + SINK_BYTES, np.where(valid, 0.0, -np.inf).astype("<f4"), DataType.FLOAT32)
         if w is None:
             pool_tensor = (
@@ -346,6 +355,7 @@ def prepare(batch, inputs, *, device_ids, group_id, placement):
         worker=batch.worker,
         batch=batch,
         cleanup=cleanup,
+        image=storage.hold_static(batch, "attention", initialized),
         device_ids=device_ids,
         cores=cores,
         allocations=allocations,

@@ -178,7 +178,7 @@ def _plan(batch, inputs, devices, cores):
     return plans, tuple(map(tuple, rows)), sizes, tuple(roles)
 
 
-def _pages(batch, memory, cleanup, plan, child, core, table, pages):
+def _pages(batch, memory, cleanup, plan, child, core, table, pages, initialized):
     count = plan["metadata"][3]
     rank = plan["rank"]
     if rank is not None:
@@ -190,10 +190,11 @@ def _pages(batch, memory, cleanup, plan, child, core, table, pages):
     address = allocation[0]
     page_view = batch.view(address.tensor((count,), DataType.UINT32), child=child, core=core, address=address)
     batch.write(page_view, table[:count].tobytes())
+    initialized.append(page_view)
     return page_view.tensor
 
 
-def fields(batch, inputs, devices, cores, memories, workspace):
+def fields(batch, inputs, devices, cores, memories, workspace, initialized):
     sink = np.asarray(inputs["sink"], "<f4")
     if sink.shape != (64,):
         raise ValueError("paged attention requires a sink per head")
@@ -214,13 +215,15 @@ def fields(batch, inputs, devices, cores, memories, workspace):
             return batch.view(start.tensor(shape, dtype), address=start, child=child, core=core)
 
         def static(offset, data, dtype):
-            batch.write(field(offset, data.shape, dtype), data.tobytes())
+            view = field(offset, data.shape, dtype)
+            batch.write(view, data.tobytes())
+            initialized.append(view)
 
         root = lane == plan["root"]
         end = WORKSPACE_BYTES if root else GATHERED_O
         count = plan["metadata"][5]
         valid = np.arange(128) < count if lane else plan["visible"] >= 0
-        workspace(batch, field, valid, compact=True, root=root)
+        workspace(batch, field, valid, initialized, compact=True, root=root)
         static(0, np.array(plan["metadata"], "<u8"), DataType.UINT64)
         static(end, sink[32 * h : 32 * h + 32], DataType.FLOAT32)
         static(end + SINK_BYTES, np.where(valid, 0.0, -np.inf).astype("<f4"), DataType.FLOAT32)
@@ -234,7 +237,9 @@ def fields(batch, inputs, devices, cores, memories, workspace):
         if plan["source"] is None:
             plan["pages"] = address.tensor((1,), DataType.UINT32)
             continue
-        plan["pages"] = _pages(batch, memories[child], cleanup, plan, child, core, main["table"], main["pages"])
+        plan["pages"] = _pages(
+            batch, memories[child], cleanup, plan, child, core, main["table"], main["pages"], initialized
+        )
         other = workspaces[t, 1 - h, lane] + PARTIAL_O
         records = batch.view(
             other.tensor((320 * count,), DataType.UINT8),
@@ -243,10 +248,12 @@ def fields(batch, inputs, devices, cores, memories, workspace):
             core=rows[child][10 * (t % 2) + 5 * (1 - h) + lane],
         )
         # The partial-output interval is already a runtime write, including this earlier receive phase.
+        directory = field(extra, (PAIR_BYTES,))
+        initialized.append(directory)
         prepare_sram_peers(
             batch,
             name=f"attention.pair[{t},{h},{lane}]",
             sources=(plan["source"], records),
-            targets=(field(extra, (PAIR_BYTES,)),),
+            targets=(directory,),
         )
     return PagedFields(rows, frames, cleanup, workspaces, plans, roles, main["pool"]["home_tensors"])

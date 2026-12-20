@@ -96,6 +96,19 @@ def run_case(case, work, *, chip_level=0, device_ids, placement=None):
             if completion is not None:
                 completion.wait(timeout=600)
             check_owners(binding, device_ids, owners, placement)
+            if not binding.all_masked:
+                for rank in (0, 79):
+                    arena = binding.arenas[rank]
+                    table, size = native_span(binding.peers.endpoints[rank])
+                    for offset in (
+                        L.WEIGHT,
+                        L.WEIGHT_SCALES,
+                        L.GATE_WEIGHT,
+                        L.IMAGE_MASK,
+                        table - arena.address.base + size - 1,
+                    ):
+                        with np.testing.assert_raises_regex(ValueError, "overlaps retained"):
+                            upload(worker, arena.address + offset, b"\x00")
             if placement is not None:
                 check_launches(config, entry, placement, [20], group_devices=device_ids, die_group=True)
             outputs = {}

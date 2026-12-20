@@ -106,8 +106,7 @@ def prepare(worker, inputs, *, device_ids=deployment.DEVICE_IDS, group_id=2, pla
 
 
 def launch(worker, handle, binding, config):
-    if "source" in binding:
-        binding.validate()
+    binding.validate()
 
     def root(orch, _args, _config):
         calls = [host_binding.invocation_args(task, ()) for task in binding.task_args_by_device]

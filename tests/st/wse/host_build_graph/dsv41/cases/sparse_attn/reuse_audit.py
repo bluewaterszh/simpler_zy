@@ -26,6 +26,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.graph_dependencies import 
 from tests.st.wse.host_build_graph.dsv41.cases.common.measurement import collect, grouped_arguments
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import check_cache_readers, read
 from tests.st.wse.host_build_graph.dsv41.cases.common.resource_audit import Frame
+from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload as upload_fixed
 from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import native_span
 from tests.st.wse.host_build_graph.dsv41.common.topology import FA_GROUPS, LI_GROUPS
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn import program
@@ -393,6 +394,12 @@ def check_rebind(inputs, reference, platform, devices, work, chip_level):
                         replay=replay,
                     )
                     check_reuse(worker, binding, args, data, data["ids"])
+                    if not replay:
+                        first = next(v for v in binding["endpoints"].values() if "directory" in v)
+                        for field in ("pages", "selection", "directory"):
+                            ep = first[field]
+                            with np.testing.assert_raises_regex(ValueError, "overlaps retained"):
+                                upload_fixed(worker, ep.address + (ep.nbytes - 1), b"\x00")
                     bits = np.stack([read(worker, ep, "<u2", (32, 512)) for ep in binding.output_endpoints])
                     actual = (bits.astype("<u4") << 16).view("<f4")
                     np.testing.assert_allclose(actual, expected[version], atol=0.002, rtol=0.016)

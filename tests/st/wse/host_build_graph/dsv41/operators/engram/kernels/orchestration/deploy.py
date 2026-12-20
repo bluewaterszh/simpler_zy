@@ -228,7 +228,7 @@ def _outputs(batch, y, arenas, observe):
     return outputs
 
 
-def _initialize(batch, frames, arenas, lookups, codes, scales, weight, mask, observe):
+def _initialize(batch, frames, arenas, lookups, codes, scales, weight, mask, observe, initialized):
     columns = np.arange(STREAMS + 1)[:, None] * HIDDEN + np.arange(SHARD)
     sources, tables = [], []
     for r, arena in enumerate(arenas):
@@ -242,7 +242,9 @@ def _initialize(batch, frames, arenas, lookups, codes, scales, weight, mask, obs
                     batch.runtime_write(view(batch, arena.slice(L.ROWS, extent - L.ROWS)))
             for start, data in lookups[r][1]:
                 dest = arena.slice(L.lookup_base(r, observe) + start, data.nbytes)
-                batch.write(view(batch, dest), data.tobytes())
+                field = view(batch, dest)
+                batch.write(field, data.tobytes())
+                initialized.append(field)
         rows = (columns + r * SHARD).reshape(-1)
         for start, payload in (
             (L.WEIGHT, codes[rows].T.tobytes()),
@@ -250,7 +252,9 @@ def _initialize(batch, frames, arenas, lookups, codes, scales, weight, mask, obs
             (L.GATE_WEIGHT, weight[:, r * SHARD : (r + 1) * SHARD].tobytes()),
             (L.IMAGE_MASK, mask.astype("u1").tobytes()),
         ):
-            batch.write(view(batch, arena.slice(start, len(payload))), payload)
+            field = view(batch, arena.slice(start, len(payload)))
+            batch.write(field, payload)
+            initialized.append(field)
         sources.append(view(batch, arena.slice(0, extent)))
         n = L.directory(r)
         tables.append(view(batch, frames[r].slice(frames[r].nbytes - n, n)))
@@ -258,6 +262,7 @@ def _initialize(batch, frames, arenas, lookups, codes, scales, weight, mask, obs
     readers = prepare_sram_peers(
         batch, name="Engram readers", sources=sources[:LOOKUP_OWNERS], targets=tables[LOOKUP_OWNERS:]
     )
+    initialized.extend(tables)
     return SramPeerBinding(roots.endpoints + readers.endpoints)
 
 
@@ -290,9 +295,12 @@ def prepare(batch, inputs, sites, device_ids, *, offset, observe, live=(), targe
         writes.extend((f"HC[{r}]", e) for r, e in enumerate(y))
     host_binding.validate(memories, device_ids, live=protected, writes=writes)
     storage.preflight(batch.worker, (storage.region(name, e.address, e.nbytes) for name, e in writes))
+    initialized = []
     if initial:
         for e, payload in zip(x, initial, strict=True):
-            batch.write(view(batch, e), payload)
+            field = view(batch, e)
+            batch.write(field, payload)
+            initialized.append(field)
     else:
         for e in x:
             view(batch, e, borrowed=True)
@@ -301,6 +309,7 @@ def prepare(batch, inputs, sites, device_ids, *, offset, observe, live=(), targe
             batch.runtime_write(view(batch, e))
 
     outputs = _outputs(batch, y, arenas, observe)
-    peers = _initialize(batch, frames, arenas, lookups, codes, scales, weight, mask, observe)
+    peers = _initialize(batch, frames, arenas, lookups, codes, scales, weight, mask, observe, initialized)
+    storage.hold_static(batch, "Engram", initialized)
     arguments = _arguments(arenas, x, peers, y, device_ids, group_id, observe)
     return arenas, x, outputs, peers, arguments
