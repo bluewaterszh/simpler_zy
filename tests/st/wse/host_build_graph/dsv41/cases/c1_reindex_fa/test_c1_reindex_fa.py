@@ -10,6 +10,7 @@
 """Original whole-operator cases with native resident ownership and reuse checks."""
 
 import json
+import struct
 from dataclasses import replace
 
 import numpy as np
@@ -20,6 +21,7 @@ from simpler.task_interface import CallConfig, DataType
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_search import dequant
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16, bf16_fma
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.retrieval import ordered_ids, rounding_recheck_sample
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.sparse_inputs import result as attention_reference
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
     check_cache_readers,
     check_groups,
@@ -35,6 +37,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.reuse_audit import (
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import bind_index_cache
 from tests.st.wse.host_build_graph.dsv41.common.deployment import COLUMNS, CORES, FA_GROUPS, LI_GROUPS, RETICLES, ROWS
 from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
+from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import native_span
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import same_span
 from tests.st.wse.host_build_graph.dsv41.common.index_scan_inputs import SELECTION
 from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
@@ -47,7 +50,7 @@ from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestra
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 from . import application
-from .golden import compute_scores
+from .golden import compute_scores, logical_inputs, make_inputs
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -108,6 +111,22 @@ def check_c1_reindex_cutoff_matches_qsli_bf16_fma():
     fp32 = (np.maximum(qk, np.float32(0.0)) @ w).astype(np.float32)
     assert sep[0] == sep[1]
     assert fp32[0] == fp32[1]
+
+
+def _check_rounding_attention(views):
+    """Build the complete cutoff and attention reference without reading the device selections."""
+    inputs = make_inputs("score_rounding_top512")
+    ids = [ordered_ids(values, positions, 512) for values, positions in compute_scores(logical_inputs(inputs))]
+    reference = attention_reference(dict(inputs, ids=ids)).reshape(16, 32, 512)
+    for group, selected in zip(LI_GROUPS, ids, strict=True):
+        np.testing.assert_array_equal(selected, np.r_[0:511, 512])
+        np.testing.assert_array_equal(views["selected_positions"][group[0]][0], np.r_[len(selected), selected])
+    for group, expected in zip(FA_GROUPS, reference, strict=True):
+        delta = views["attention"][group[0]].astype("f8") - expected
+        assert np.isfinite(delta).all()
+        assert (np.abs(delta) <= 0.002 + 0.016 * np.abs(expected)).all()
+        assert np.linalg.norm(delta) <= 0.008 * np.linalg.norm(expected.astype("f8"))
+    return dict(output="attention", check="cpu_ordered_ids", elements=reference.size)
 
 
 def split_scan_inputs(inputs, *, shift_pages):
@@ -217,6 +236,51 @@ def _joint_preflight(worker, inputs, devices, monkeypatch, reject_write):
     assert set(worker._fixed_allocations) == base
 
 
+def _check_rescan_resources(worker, scan, args, start, ratio):
+    """Check every admissible header length against the actual sender capacity and directory."""
+    active = 0
+    absent = 0xFFFFFFFF
+    for token in range(8):
+        visible = (start + token + 1) // ratio
+        limit = min(2048, (visible + 7) // 8)
+        root = scan.arenas[token, 0]
+        meta = read(worker, root.address, (32,), "<u4")
+        assert int(meta[20]) == 14 and int(meta[27]) == min(visible, 15 * 512)
+        packets = read(worker, root.address + int(meta[19]), (14 * 40,), "u1")
+        for stripe in range(15):
+            arena = scan.arenas[token, stripe]
+            words = read(worker, arena.address, (32,), "<u4")
+            blocks = max(n * (stripe + 1) // 15 - n * stripe // 15 for n in range(limit + 1))
+            rows = min(visible, 8 * blocks)
+            take = min(512, rows)
+            assert tuple(words[6:8]) == (rows, take) and bool(words[2] & 1) == bool(rows)
+            assert bool(words[25]) == bool(rows or stripe == 0)
+            if rows:
+                active += 1
+            else:
+                assert all(int(words[i]) == absent for i in range(13, 19))
+                child, offset = token // 2, 5 * (15 * (token % 2) + stripe)
+                for i, size in enumerate((1, 2, 4), 1):
+                    assert native_span(args[child].tensor(offset + i)) == (arena.address.base, size)
+                if stripe:
+                    assert int(words[24]) == absent
+                    assert arena.nbytes == 128 + 80 * (stripe < 10)
+            if stripe:
+                address = arena.address.base + (int(words[15]) if rows else 0)
+                if rows:
+                    assert int(words[16]) == int(words[15]) + 4 * take
+                assert struct.unpack_from("<QQQIIII", packets, 40 * (stripe - 1)) == (
+                    address,
+                    0,
+                    6 * take if rows else 16,
+                    arena.device_id,
+                    arena.core,
+                    1,
+                    0,
+                )
+    assert verify_scan_sources(worker, scan) == 2 * active
+
+
 def _rescan(worker, deployment, attention, handle, config, inputs):
     assert len(deployment.fixed_writes) == 80
     deployment.validate()
@@ -231,7 +295,7 @@ def _rescan(worker, deployment, attention, handle, config, inputs):
         timeout=1800,
     )
     roles = scan_roles(worker, deployment)
-    assert verify_scan_sources(worker, deployment) == 240
+    _check_rescan_resources(worker, deployment, args, inputs["start"], inputs["ratio"])
     assert roles["launched_scan_cores_per_device"] == [30] * 4
     _check_summaries(roles["scan_roles"], inputs["cand_pool"], inputs["start"], inputs["ratio"])
     if "scope_owners" not in inputs and "index_cache" not in inputs:
@@ -428,6 +492,8 @@ def test_c1_reindex_fa(request, case, remap, tmp_path, st_platform, st_device_id
 
         application.example(case, run, compare)
         checks.extend(check_groups(case, application.final_checks, groups, views))
+        if case == "score_rounding_top512":
+            checks.append(_check_rounding_attention(views))
         (tmp_path / "checks.json").write_text(json.dumps(checks, indent=2) + "\n")
     finally:
         worker.close()

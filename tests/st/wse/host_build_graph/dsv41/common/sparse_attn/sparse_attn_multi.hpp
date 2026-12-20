@@ -81,14 +81,12 @@ void sparse_attn_partial_matmul(
 
     using gmQ = global_tensor<dtype, RowMajor<4 * kHeads, HeadDim>>;
     using gmGatherKV = global_tensor<dtype, RowMajor<kKeysPerBlock, HeadDim>>;
-    using gmMask = global_tensor<float, RowMajor<kHeads, kKeysPerBlock>>;
     using gmScore = global_tensor<float, RowMajor<kHeads, kKeysPerBlock>>;
     using gmRow = global_tensor<float, RowMajor<kHeads, 1>>;
     using gmHeadStats = global_tensor<float, RowMajor<8, 1>>;
     using itQ = global_iterator<gmQ, tileQ>;
     using itK = global_iterator<gmGatherKV, tileK>;
     using itV = global_iterator<gmGatherKV, tileV>;
-    using itMask = global_iterator<gmMask, tileScore>;
     using gmNum = global_tensor<float, RowMajor<kHeads, HeadDim>>;
     using itNum = global_iterator<gmNum, tileO>;
     itNum num_iter(out_num);
@@ -132,12 +130,10 @@ void sparse_attn_partial_matmul(
         }
     };
 
-    alignas(128) float mask[kHeads * kKeysPerBlock];
     alignas(128) float reduce_stage[kHeads * kKeysPerBlock];
     alignas(128) float row_stage[kHeads] = {};
     gmScore gReduce(reduce_stage);
     gmExpRow gExp(row_stage);
-    itMask mask_iter(mask);
     itQ gIterQ(q);
 
     const unsigned pe = get_pe_id();
@@ -168,14 +164,6 @@ void sparse_attn_partial_matmul(
     // block; a decoded Vec tile cannot be a TMATMUL B operand directly.
     pipe_sync();
     groups[pe].block.sync();
-    if (!mask_row)
-        for (int key_slot = 0; key_slot < kKeysPerBlock; ++key_slot) {
-            const int slot = key_slot;
-            const bool valid = slot < count && (mode == 2 || positions[slot] >= 0);
-            for (int head = 0; head < kHeads; ++head) {
-                mask[head * kKeysPerBlock + key_slot] = valid ? 0.0f : -__builtin_inff();
-            }
-        }
     itK gIterK(kv_block);
     itV gIterV(kv_block);
 
@@ -207,8 +195,17 @@ void sparse_attn_partial_matmul(
         TLOAD(row, source);
         TCOLEXPAND(maskTile, row);
     } else {
-        auto maskView = mask_iter(0, 0);
-        TLOAD(maskTile, maskView);
+        // The paired cache reader publishes a dense prefix. All heads use the same live count.
+        if (!dynamic_selection || mode != 2) __builtin_trap();
+        using Columns = VecTileM16<uint32_t, 1, kKeysPerBlock>;
+        Columns bits;
+        PredicateTile<Columns> valid;
+        TCI(bits, 0u);
+        TCMPS<CmpMode::LT>(valid, bits, static_cast<uint32_t>(count));
+        TEXPANDS(bits, 0u);
+        TSELS(bits, valid, __builtin_bit_cast(uint32_t, -__builtin_inff()), bits);
+        auto row = reinterpret_tile<float>(bits);
+        TCOLEXPAND(maskTile, row);
     }
     TADD(scores, scores, maskTile);
 

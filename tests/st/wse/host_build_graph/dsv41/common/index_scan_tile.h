@@ -185,7 +185,10 @@ inline Totals gather(const Plan &p, const uint32_t *candidates, uint8_t *frame, 
             const auto &packet = reinterpret_cast<const peer::Endpoint *>(frame + p.summaries)[index++];
             if (n) {
                 exchange::gather_segment(pe, reinterpret_cast<uint8_t *>(ids + total.positions), packet, 0, 4 * n);
-                const auto value_offset = candidates ? 4 * p.take : 4 * n;
+                // Rescan packets reserve different ID capacities, followed by the same number of BF16 scores.
+                if (candidates && (packet.extent % 6 || packet.extent > 6 * 512 || 6 * n > packet.extent))
+                    __builtin_trap();
+                const auto value_offset = candidates ? 4 * (packet.extent / 6) : 4 * n;
                 exchange::gather_segment(
                     pe, reinterpret_cast<uint8_t *>(scores + total.positions), packet, value_offset, 2 * n
                 );

@@ -431,9 +431,11 @@ def _plan_token(plan, t, cache_sites, *, receivers, fixed_receivers):
     blocks = inputs["ratio"] == 1 and not plan.rescan
     sites, merge = _token_sites(plan, t, fragments, cache_sites, receivers, fixed_receivers)
     root = slots[0]
-    total = sum(f.take for f in fragments)
+    total = min(v, L.STRIPES * (SELECTION - 1)) if plan.rescan else sum(f.take for f in fragments)
     block_total = (v + 7) // 8 if blocks else 0
     summaries = sum(f.take > 0 and x != merge for f, x in zip(fragments, sites, strict=True))
+    if plan.rescan and v:
+        summaries = L.STRIPES - 1
     rows = plan.sources["split_k"][0].nbytes // 64
     limit = _scan_blocks(inputs["start"], inputs["ratio"])
     if plan.rescan:
@@ -536,9 +538,19 @@ def _allocate(plan, cleanup, site, n):
     return Endpoint(alloc[0], n, child, core, plan.device_ids[child])
 
 
+def _candidate(batch, plan, cleanup, frame):
+    owner = LI_GROUPS[frame.token][frame.stripe]
+    if plan.headers:
+        data = plan.headers[owner].tobytes()
+        ep = _allocate(plan, cleanup, frame.site, len(data))
+        view = _operand(batch, ep, write=True, dtype=DataType.INT32, shape=(1, CAND_POOL))
+        batch.write(view, data)
+        return view.tensor
+    return _operand(batch, plan.inputs["cand_pool"][owner], shape=(1, CAND_POOL), dtype=DataType.INT32).tensor
+
+
 def _inputs(batch, plan, cleanup, frame, local_pages, addresses):
     t, s = frame.token, frame.stripe
-    owner = LI_GROUPS[t][s]
     origin = plan.slots[t].index(frame.site)
 
     def store(payload, dtype, shape):
@@ -568,7 +580,7 @@ def _inputs(batch, plan, cleanup, frame, local_pages, addresses):
             if frame.fragment.rows
             else weight.tensor()
         )
-    if frame.page_count or plan.rescan:
+    if frame.page_count:
         start, n = (0, len(plan.split_table)) if plan.rescan else (frame.page_start, frame.page_count)
         if frame.site in local_pages:
             binding, rank = local_pages[frame.site]
@@ -577,12 +589,9 @@ def _inputs(batch, plan, cleanup, frame, local_pages, addresses):
             pages = store(plan.split_table[start : start + n].tobytes(), DataType.UINT32, (n,))[1]
     else:
         pages = weight.tensor(shapes=(1,), dtype=DataType.UINT32)
-    if plan.headers:
-        candidates = store(plan.headers[owner].tobytes(), DataType.INT32, (1, CAND_POOL))[1]
-    elif plan.rescan:
-        candidates = _operand(batch, plan.inputs["cand_pool"][owner], shape=(1, CAND_POOL), dtype=DataType.INT32).tensor
-    else:
-        candidates = weight.tensor(shapes=(1,), dtype=DataType.INT32)
+    candidates = (
+        _candidate(batch, plan, cleanup, frame) if plan.rescan else weight.tensor(shapes=(1,), dtype=DataType.INT32)
+    )
     return (q, w, pages, candidates), stride
 
 
@@ -635,7 +644,12 @@ def _initialize(batch, frame, arena, stride):
 def _remote_packets(batch, t, token, merger, arenas):
     packets = []
     for other in token:
-        if other.stripe == merger or not other.fragment.rows:
+        if other.stripe == merger:
+            continue
+        if not other.fragment.rows:
+            # The rescan directory is indexed by stripe. Empty entries retain their real control prefix.
+            if other.flags & L.RESCAN:
+                packets.append(_operand(batch, arenas[t, other.stripe].slice(0, 16), write=True))
             continue
         end = other.offset("values") + 2 * other.fragment.take
         if other.block_capacity:
@@ -649,6 +663,9 @@ def _directories(batch, plan, frames, arenas, views, addresses):
     selection = {}
     actual = {}
     replicas = {(v.child, v.core): rank for rank, v in views["split_k"].items()}
+    local = {x.site for x in frames.values() if x.fragment.rows}
+    # Share nonlocal reads across the replicas which have no scoring reader at their own site.
+    remote = iter(sorted(rank for site, rank in replicas.items() if site not in local)) if plan.rescan else iter(())
     for t, group in enumerate(LI_GROUPS):
         token = [frames[t, s] for s in range(L.STRIPES)]
         root = token[0].sites.index(token[0].root)
@@ -679,7 +696,9 @@ def _directories(batch, plan, frames, arenas, views, addresses):
                 prepare_sram_peers(batch, name=f"Scan.{name}[{t},{s}]", sources=sources, targets=(target,))
 
             if x.fragment.rows:
-                rank = replicas.get(x.site, (30 * x.site[0] + x.site[1]) % 8)
+                rank = replicas.get(x.site)
+                if rank is None:
+                    rank = next(remote, (30 * x.site[0] + x.site[1]) % 8)
                 ks = tuple(views[name][rank] for name in ("split_k", "split_s"))
                 table("cache", ks)
                 actual[t, s] = ks
@@ -792,17 +811,18 @@ def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_rec
         receiver = None if receivers is None else receivers[t]
         for x in _plan_token(plan, t, cache_sites, receivers=receiver, fixed_receivers=fixed_receivers):
             key = t, x.stripe
-            empty = plan.projection is not None and not x.fragment.rows
+            empty = (plan.projection is not None or plan.rescan) and not x.fragment.rows
             if not empty:
                 inputs, stride = _inputs(batch, plan, cleanup, x, local_pages, addresses)
             owner = terminals if x.flags & L.ROOT and not plan.c1 else cleanup
             a = _allocate(plan, owner, x.site, x.length)
             if empty:
-                # No query, weight, page or candidate is read by this participant.
-                # Point the four unused slots at its initialized local control word.
-                inputs = tuple(
-                    a.tensor(shapes=(1,), dtype=kind)
-                    for kind in (DataType.UINT8, DataType.BFLOAT16, DataType.UINT32, DataType.INT32)
+                # The merger still reads the complete rescan header when its own score stripe is empty.
+                inputs = (
+                    a.tensor(shapes=(1,), dtype=DataType.UINT8),
+                    a.tensor(shapes=(1,), dtype=DataType.BFLOAT16),
+                    a.tensor(shapes=(1,), dtype=DataType.UINT32),
+                    _candidate(batch, plan, cleanup, x) if plan.rescan else a.tensor(shapes=(1,), dtype=DataType.INT32),
                 )
                 stride = 0
             x.locate_scratch(a.address.base)

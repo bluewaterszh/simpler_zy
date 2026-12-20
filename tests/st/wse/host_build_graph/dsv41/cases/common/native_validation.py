@@ -191,7 +191,7 @@ def scan_roles(worker, scan):
                     remote_cache=bool(count and not flags & 128),
                     summary_sender=sender,
                     summary_receiver=False,
-                    summary_entry=bool(flags & 1 and not flags & 2),
+                    summary_entry=bool((flags & 1 or flags & 16 and flags & 32) and not flags & 2),
                     summary_entries=0,
                     summary_directory_bytes=0,
                     summary_bytes=payload,

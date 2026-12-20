@@ -49,21 +49,19 @@ def counter_offset(capacity):
     return sentinel_offset(capacity) + 2 * align(selection_bytes) + selection_bytes
 
 
-def _rescan_limits(visible, stripe):
+def _rescan_rows(visible, stripe):
     # Candidate order and count are runtime data. Each additional 15 blocks
     # increases every stripe's share by exactly one.
     limit = min((visible + 7) // 8, 2048)
     blocks = max(
         n * (stripe + 1) // STRIPES - n * stripe // STRIPES for n in range(max(0, limit - STRIPES + 1), limit + 1)
     )
-    return min(visible, 8 * blocks), min(visible, 8 * limit, STRIPES * (SELECTION - 1))
+    return min(visible, 8 * blocks)
 
 
 def scratch_writes(frame):
     """Union of field prefixes used by successive selections in this arena."""
     rows, total = frame.fragment.rows, frame.total
-    if frame.flags & RESCAN:
-        rows, total = _rescan_limits(frame.visible, frame.stripe)
     blocks = frame.block_capacity
     merged = total if frame.flags & MERGE else 0
     merged_blocks = (frame.visible + 7) // 8 if frame.flags & MERGE and frame.flags & CANDIDATES else 0
@@ -107,10 +105,8 @@ def partition(visible, *, rescan=False):
     """Candidate order and the position of its short block are runtime values."""
     blocks = (visible + 7) // 8
     if rescan:
-        blocks = min(blocks, 2048)
-        # A candidate count below capacity can move the longest interval to any stripe.
-        limit = (blocks + STRIPES - 1) // STRIPES
-        return tuple(Stripe(0, limit, 8 * limit) for _ in range(STRIPES))
+        rows = (_rescan_rows(visible, stripe) for stripe in range(STRIPES))
+        return tuple(Stripe(0, (count + 7) // 8, count) for count in rows)
     starts = [blocks * s // STRIPES for s in range(STRIPES + 1)]
     return tuple(Stripe(a, b, min(visible, 8 * b) - 8 * a) for a, b in zip(starts[:-1], starts[1:], strict=True))
 
@@ -149,7 +145,7 @@ def host_cache_sites(inputs, placement, *, headers):
             if headers:
                 count = _candidate_rows(visible, stripe, headers[LI_GROUPS[token][0]][0])
             else:
-                count = _rescan_limits(visible, stripe)[0] if rescan else part.rows
+                count = part.rows
             loads.append((align(count, 8) if observed else count, sites[stripe]))
     return tuple(site for _, site in sorted(loads, key=lambda pair: -pair[0])[:8])
 

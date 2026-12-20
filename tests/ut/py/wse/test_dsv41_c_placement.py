@@ -67,6 +67,21 @@ def test_host_replicas_match_eight_largest_joint_consumers(start, ratio):
     assert sorted(local) == sorted(rows)[-8:]
 
 
+@pytest.mark.parametrize("visible", [1, 7, 8, 9, 16, 17, 111, 112, 113, 120, 121, 512, 513, 16401, 131072])
+def test_rescan_all_candidate_counts_fit_their_own_packets(visible):
+    limit = min(2048, (visible + 7) // 8)
+    maxima = [0] * 15
+    for n in range(limit + 1):
+        for s in range(15):
+            first, end = n * s // 15, n * (s + 1) // 15
+            maxima[s] = max(maxima[s], min(visible, 8 * (end - first)))
+    parts = layout.partition(visible, rescan=True)
+    assert [f.rows for f in parts] == maxima
+    if 9 <= visible <= 16:
+        assert [s for s, f in enumerate(parts) if f.rows] == [7, 14]
+        assert parts[0].take == 0 and parts[14].take == 8
+
+
 @pytest.mark.parametrize("start", [8, 513, 16401, 131064])
 def test_host_rescan_replicas_follow_live_order_including_partial_block(start):
     mapping = _sites()

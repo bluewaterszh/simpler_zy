@@ -61,9 +61,14 @@ receive their own 513-word selection header. [Attention](../../operators/sparse_
 One primary delivers the selected records to both halves before local decode. The shared home GM pool and
 the source-specific compressed and split index page tables remain distinct.
 
-Each stripe reserves a bounded ID interval and a BF16 score interval.
+Only stripes that can receive a candidate block reserve score inputs,
+K/S staging and ID/BF16 score intervals. At visible lengths 9 through
+16 only stripes 7 and 14 can score. Stripe 0 merges and retains its
+selection scratch. Each of the other 14 stripes keeps its directory
+entry, pointing to the local control prefix when it can never send.
 The merger derives their live widths from the same candidate header,
-including the position of a partial block. Only live entries move.
+including the position of a partial block. It obtains the ID capacity
+of each sender from its packet extent. Only live entries move.
 The root supplies its local header directly. Nine other Cores receive
 the same full header for the attention readers.
 
