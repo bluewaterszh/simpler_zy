@@ -292,7 +292,7 @@ def plan_scan(worker, inputs, *, mode: RetrievalMode, device_ids=DEVICE_IDS, wor
         raise ValueError("candidate_offset requires a full C1 scan and an aligned SRAM destination")
     sites = tuple(divmod(owner, CORES_PER_DEVICE) for owner in physical[:8])
     if "index_cache" not in inputs and "scan_q" not in inputs and inputs.get("scope_owners") is None:
-        sites = L.host_cache_sites(inputs, placement)
+        sites = L.host_cache_sites(inputs, placement, headers=headers)
     sp, sources, live, cache_writes = plan_cache(
         worker,
         inputs,

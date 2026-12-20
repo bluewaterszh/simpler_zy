@@ -48,7 +48,7 @@ def test_full_scan_sites_keep_one_joint_assignment(visible):
 @pytest.mark.parametrize("start,ratio", [(8, 1), (1, 2), (16401, 1), (513, 2), (131064, 1), (131064, 2)])
 def test_host_replicas_match_eight_largest_joint_consumers(start, ratio):
     mapping = _sites()
-    assigned = layout.host_cache_sites(dict(start=start, ratio=ratio), mapping)
+    assigned = layout.host_cache_sites(dict(start=start, ratio=ratio), mapping, headers={})
     assert len(set(assigned)) == 8
     rows = []
     local = []
@@ -65,6 +65,31 @@ def test_host_replicas_match_eight_largest_joint_consumers(start, ratio):
             if site in assigned:
                 local.append(f.rows)
     assert sorted(local) == sorted(rows)[-8:]
+
+
+@pytest.mark.parametrize("start", [8, 513, 16401, 131064])
+def test_host_rescan_replicas_follow_live_order_including_partial_block(start):
+    mapping = _sites()
+    rows = {}
+    headers = {}
+    for token in range(8):
+        visible = start + token + 1
+        n = 0 if token == 0 else min((visible + 7) // 8, 2048)
+        tail = (visible - 1) // 8
+        ids = list(range(tail, tail - n, -1))
+        order = ids[token:] + ids[:token]
+        root = 30 * (token // 2) + 3 * (token % 2)
+        headers[root] = np.asarray([[n, *order]], "<i4")
+        for s in range(15):
+            stripe = order[n * s // 15 : n * (s + 1) // 15]
+            expected = sum(min(8, visible - 8 * block) for block in stripe)
+            assert layout._candidate_rows(visible, s, headers[root][0]) == expected
+            rows[mapping[token, s]] = expected
+    inputs = dict(start=start, ratio=1, cand_pool=headers)
+    assigned = layout.host_cache_sites(inputs, mapping, headers=headers)
+    assert len(set(assigned)) == 8
+    assert sorted(rows[x] for x in assigned) == sorted(rows.values())[-8:]
+    assert not set(assigned).intersection(mapping[0, s] for s in range(15))
 
 
 def test_compact_window_keeps_holes_and_repeated_slots():

@@ -12,6 +12,7 @@
 from dataclasses import dataclass, field
 
 from .....common.index_scan_inputs import SELECTION
+from .....common.topology import LI_GROUPS
 
 STRIPES = 15
 BLOCKS = 30
@@ -118,7 +119,17 @@ def lane_count(n, lane):
     return min(128, max(0, n - 128 * (lane - 1)))
 
 
-def host_cache_sites(inputs, placement):
+def _candidate_rows(visible, stripe, header):
+    # This Host header has already been validated. The device still partitions its own live copy.
+    n = int(header[0])
+    first, end = n * stripe // STRIPES, n * (stripe + 1) // STRIPES
+    rows = 8 * (end - first)
+    if visible % 8 and visible // 8 in header[1 + first : 1 + end]:
+        rows -= 8 - visible % 8
+    return rows
+
+
+def host_cache_sites(inputs, placement, *, headers):
     """Place eight K/S replicas at the largest co-consumed ranges across the whole die."""
     rescan = inputs.get("cand_pool") is not None
     observed = inputs.get("observe_scores", False)
@@ -135,7 +146,10 @@ def host_cache_sites(inputs, placement):
             )
             sites[0], sites[winner] = sites[winner], sites[0]
         for stripe, part in enumerate(parts):
-            count = _rescan_limits(visible, stripe)[0] if rescan else part.rows
+            if headers:
+                count = _candidate_rows(visible, stripe, headers[LI_GROUPS[token][0]][0])
+            else:
+                count = _rescan_limits(visible, stripe)[0] if rescan else part.rows
             loads.append((align(count, 8) if observed else count, sites[stripe]))
     return tuple(site for _, site in sorted(loads, key=lambda pair: -pair[0])[:8])
 

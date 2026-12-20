@@ -48,7 +48,10 @@ The following device final-state views are for `fixed_batch`. Shapes include the
 Reindex shares [Scan 138](../../common/index_scan_tile.h) with
 [C1 Retrieval](../c1_retrieval/tensor-shapes.md). Each of the 120 Cores
 reads a `cand_pool` row from L20 or the Host with an I32 count and space
-for 2048 I32 block IDs. Scan moves a partial block to the end of its
+for 2048 I32 block IDs. For standalone Host rows without a fixed placement,
+the eight split K and scale replicas go to the Cores with the most valid
+positions in their assigned stripes. A resident cache retains its original
+physical owners. Scan moves a partial block to the end of its
 stripe to mask invisible positions. Empty stripes report zero.
 The root writes up to 512 positions in ascending ID order and synchronizes
 its four PEs. Reindex produces no new candidate list.

@@ -24,6 +24,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import (
     check_cache_readers,
     check_groups,
     scan_roles,
+    verify_scan_sources,
 )
 from tests.st.wse.host_build_graph.dsv41.cases.sparse_attn.reuse_audit import (
     check_reuse,
@@ -230,8 +231,18 @@ def _rescan(worker, deployment, attention, handle, config, inputs):
         timeout=1800,
     )
     roles = scan_roles(worker, deployment)
+    assert verify_scan_sources(worker, deployment) == 240
     assert roles["launched_scan_cores_per_device"] == [30] * 4
     _check_summaries(roles["scan_roles"], inputs["cand_pool"], inputs["start"], inputs["ratio"])
+    if "scope_owners" not in inputs and "index_cache" not in inputs:
+        rows = {(r["device"], r["core"]): r["rows"] for r in roles["scan_roles"]}
+        sites = {(k.device, k.core) for k, _ in deployment.cache_sources.values()}
+        assert len(sites) == 8
+        assert sorted(rows[x] for x in sites) == sorted(rows.values())[-8:]
+        for key, (source, _) in deployment.cache_sources.items():
+            reader = deployment.arenas[key]
+            if (reader.device_id, reader.core) in sites:
+                assert (source.device, source.core) == (reader.device_id, reader.core)
     regions = {
         source.base: (source.address, source.nbytes) for pair in deployment.cache_sources.values() for source in pair
     }
