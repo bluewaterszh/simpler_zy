@@ -130,7 +130,7 @@ directory rename publishes the complete archive. A rejected export leaves
 the final destination unused and grants no new handoff.
 A resident transfer retains the eight whole selection allocations
 (342016 B), the four original 8 B page tables and the shared 81920 B pool
-through L3 Fetch and attention. Cooperating writers check all home aliases
+through the last L3 paged-attention read. Cooperating writers check all home aliases
 and the physical byte ranges of retained SRAM. Direct external writes
 outside the application's exclusive Worker protocol are unsupported.
 

@@ -200,7 +200,7 @@ def run_with_worker(
         if layer in (20, 24):
             stage["indexer"] = verify_indexer(child)
         if layer == 20:
-            stage["gen_cand_pool"] = verify_candidate_pool(child)
+            stage["candidate_replicas"] = verify_candidate_pool(child)
             stage["retrieve"] = verify_full_scan(worker, child.stages["retrieve"])
         if layer == 24:
             stage["rescan_roles"] = scan_roles(worker, child.stages["reindex"])

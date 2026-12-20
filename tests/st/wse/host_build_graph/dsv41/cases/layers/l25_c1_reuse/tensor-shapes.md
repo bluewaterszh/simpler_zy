@@ -7,14 +7,17 @@ The Simpler test in this directory checks the logical outputs against the CPU re
 
 ## Current 120-core deployment
 
-The file-backed case reconstructs the local selection headers from eight
-verified L24 roots. In the resident chain each of the 80 FA Cores keeps
-its L24 selection address. Fetch 56 uses the L20 compressed pool on the
-64 cache lanes. Each reads at most 128 records of 320 bytes and passes
-the local buffer and one U32 count to Attention 134. Lane 0 of each
-five-Core group processes the private L25 window.
+The file-backed case binds the selected IDs from the eight verified
+L24 roots. The resident chain borrows the 80 selection endpoints,
+the shared L20 pool and its reader page prefixes. Both paths check
+the provenance of the L24 IDs and the L20 cache.
 
-Each of the remaining 15 C1 layers consumes the latest index and L20 compressed cache. L25 separately checks the provenance of the L24 IDs and L20 cache, as well as the L20 run identifier used by L24. Outputs are collected separately in four routed/shared slots; the four roots are 0, 30, 60, 90.
+A single grouped Run covers the front, K134 attention and the four
+expert slots. Each five-Core group uses lane zero for the private L25
+window. Only occupied compressed segments need a record buffer. One
+primary per visible segment reads the ordered IDs and shares the
+320-byte rows with the other half of the heads. Each segment covers
+at most 128 records. The short-history chain uses eight reader pairs.
 
 The existing `l25_c1_reuse` case runs the device and computes reference outputs from the same `LayerSample`. L25 `golden.py`
 converts inputs to logical arrays and reuses the math shared with standalone operators under `cases/common/golden/`: mHC, Q/KV projection,

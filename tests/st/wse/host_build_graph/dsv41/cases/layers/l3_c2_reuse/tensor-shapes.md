@@ -38,6 +38,9 @@ its final wait and its full accepted manifest. The reader verifies the
 single active lease and waits for that same completion before accessing
 child memory. The eight complete root allocations, all four original
 page copies and the shared pool remain reserved through the last reader.
+The K134 preparation uses the active lease to validate its eight sources,
+their counts, the ordered page table and the original pool generation.
+The receiving batch owns the loan through the final L3 wait.
 K134 reads the actual selected rows and shares only valid records with
 the second half. Each active role has its own dynamically allocated
 storage. A single grouped Run covers the private front, attention and

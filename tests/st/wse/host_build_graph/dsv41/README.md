@@ -23,7 +23,7 @@ and applies them to both frame validation and execution.
 | K | Ordered K members on child 0. Postprocessing alone uses one Block. |
 | Q | Local slots after distributing scope owners. Full-die slots are Device-major and smaller scopes are interleaved. |
 | Sparse Attention, SWA and FA reuse | Local token, then half, then lane. Each row has 20 entries. |
-| C1 Reindex and Retrieval | Local token, then stripe. Each row has 30 entries. C1 Reindex shares the first ten stripes of each token with Fetch and Attention. |
+| C1 Reindex and Retrieval | Local token, then stripe. Each row has 30 entries. C1 Reindex shares the first ten stripes of each token with paged Attention. |
 | Weights, Compressor, HC FFN, Engram, WO Projection and LM Head | Logical ranks filtered by child, preserving rank order. |
 | WO Input | A 30-Core placement row. The first 16 Blocks read the attention roots and pack the local heads. |
 | Gate and FFN | Expert ranks filtered by Worker child. Each phase selects its active ranks. |
@@ -82,12 +82,12 @@ All application writers share the [fixed-range checks](common/fixed_global_regio
 An active pool claims all four home aliases. The same checks cover the
 root-window aliases of retained SRAM allocations. Plan the complete target
 set before uploading and recheck it before a delayed write or submission.
-Q, Weights, K, Compressor and Fetch plan their actual SRAM copies, peer
+Q, Weights, K, Compressor and paged Attention plan their actual SRAM copies, peer
 tables, transport and device outputs before the first upload. When composed,
 they validate the combined layout before copying in the original order.
 Each plan holds the bytes it will read, including input padding and indirect
 tables. A later legal write to any byte of an idle image invalidates the
-old plan, even for identical data. Fetch verifies the original pool generation
+old plan, even for identical data. Paged Attention verifies the original pool generation
 during planning and submission. Its reader covers every home through FA. Prepare it again against current inputs.
 The original update stays visible at every home until its completion
 callback. Active readers and pending updates exclude overlapping writers.
@@ -106,7 +106,7 @@ through raw Worker APIs or foreign pointers are outside this guarantee.
 
 Use the existing [C1 publication](common/candidate_pool.py) when passing
 resident L20 outputs through L24 to L25. It owns the 120 candidate copies,
-the shared cache, the optional 80 external page tables and L24's 80 selection
+the shared cache, the eight short-history page prefixes and L24's 80 selection
 headers. The last consumer inherits cleanup on success. A caller retaining
 a producer for retry registers
 `stack.callback(producer.candidate_publication.release, producer)` on its
@@ -119,7 +119,8 @@ does this for each handoff. Unconfirmed reclamation requires closing the Worker.
   grouped invocation covers the MLA inputs through the FFN outputs,
   including the K138 to K134 dependency on each Device. The Scan and
   attention deployment functions also serve standalone callers. External
-  Engram and Combine calls retain their own lifetimes. Use ordered Core
+  inputs have explicit lifetimes. The active Engram and Combine kernels
+  run inside the layer graph. Use ordered Core
   rows for explicit Q, Scan, attention and output placements. Q and Scan
   must select the same physical site for each required record.
 - MLA writes Query and Window at the attention receivers. The attention
@@ -133,7 +134,7 @@ does this for each handoff. Unconfirmed reclamation requires closing the Worker.
 - Gate and FFN reserve fields by role. A local offset header describes each
   frame. Valid counts and routed payloads stay dynamic. The shared expert
   has a fixed token permutation. Preserve its initialized count and tails.
-- Keep the mixed-memory Engram and Combine cursors in their active callers.
+- Bind Engram and Combine fields only at their actual SRAM consumers.
   Retain completed stage resources across batches for every later reader.
 
 `cases/common/locality.py` checks actual argument descriptors and decoded

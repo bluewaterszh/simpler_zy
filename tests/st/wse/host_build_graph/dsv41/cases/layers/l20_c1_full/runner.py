@@ -119,7 +119,7 @@ def run_with_worker(
     checks = check_c1(application, case, actual, expected, {name: spec["owners"] for name, spec in specs.items()})
     functional = dict(
         indexer=verify_indexer(binding),
-        gen_cand_pool=verify_candidate_pool(binding),
+        candidate_replicas=verify_candidate_pool(binding),
         retrieve=verify_full_scan(worker, binding.stages["retrieve"]),
     )
     verify_c1_fetch(binding, 20, actual["selected_positions"], actual["compressed_pool"][0], inputs.attention["table"])

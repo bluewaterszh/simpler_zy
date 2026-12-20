@@ -58,8 +58,9 @@ initialized in their final SRAM allocations before submission. The runner
 decodes actual grouped arguments with the child manifests and checks the
 live allocations, branch dependencies and physical ownership. QA and Query
 projection stay independent of KV projection and cache preparation through
-K20. Both branches may feed Query delivery at K216. Engram and
-Combine have independent launch boundaries.
+K20. Both branches may feed Query delivery at K216. An active Engram stage precedes HC QA in
+that same invocation. When requested, K136 follows FFN Down in the layer
+graph and produces the residual shards for the next layer.
 
 To compare two complete captures, run the following from the repository root.
 Keep the case, input, placement, model and ordered Device list identical.

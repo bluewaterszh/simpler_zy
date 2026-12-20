@@ -7,18 +7,21 @@ The L25 fixture runs the full native predecessor and its original golden checks.
 
 ## Current 120-core deployment
 
-L24/28/32/36 consume L20 split K, scales and candidates for rescoring. L24 records the L20 outputs actually read and publishes the IDs for this run. Outputs are collected separately in four routed/shared slots; the four roots are 0, 30, 60, 90.
+L24 checks the inherited `index_cache_basis` before starting the front.
+Its one grouped invocation uses K138 for rescoring, K134 for paged
+attention and the original WO, HC, Gate and FFN stages for the tail.
 
-L24 checks the inherited `index_cache_basis` before starting its frontend.
-The 120 scan Cores read Q locally with a token stride of 2176 bytes.
-After Q and Weights complete, a gather distributes a BF16 [1,32] weight row
-to each receiver. C1 Retrieval 138 scores the L20 candidate blocks using split K and scales.
-The file-backed case rebuilds 15 local candidate headers per token from
-the eight validated roots. In the resident case, all 120 scan Cores read
-the actual L20 `cand_pool` addresses directly. Each query root distributes
-its I32[513] selection inside Scan. Fetch 56 uses the local headers and
-passes records and lengths to Attention 134. L25 in the resident case
-retains the same 80 headers through its own Fetch.
+The file-backed case reconstructs 15 local candidate headers per token
+from the eight verified roots. The resident case uses all 120 original
+L20 addresses. For this short history, only stripes 7 and 14 may score
+records. They read the local 2,176-byte Q and 64-byte BF16 weight rows.
+Stripe zero merges the ordered summaries. The remaining directory slots
+use real local control words and have no score payload.
+
+K138 publishes the active portion of each I32[513] selection at ten
+receivers per token. The static tail stays at -1. K134 reads the valid
+compressed records once per token and shares them between head halves.
+The resident L25 reader keeps the same 80 complete selection bindings.
 
 The following is the device end-state view for `l24_c1_reindex`. Shapes include the capacity and padding actually observed in this case.
 
@@ -68,8 +71,6 @@ The L24 archive records the actual predecessor reads and execution digests.
 
 The resident reader verifies every candidate against the same live L20
 publication before preparing the front and again at Scan binding. A changed
-endpoint or a stale completion invalidates the borrow. Joint preparation
-validates both Scan and Fetch layouts, registers the fixed Fetch workspace,
-and completes Scan initialization before uploading the deferred Fetch
-inputs. A failure discards the new preparation. The original L20 owner
-retains the published cache on a confirmed rejection.
+endpoint or a stale completion invalidates the borrow. One batch binds the actual
+Scan and attention operands. A confirmed rejection releases the failed
+preparation and leaves the original producer responsible for its cache.

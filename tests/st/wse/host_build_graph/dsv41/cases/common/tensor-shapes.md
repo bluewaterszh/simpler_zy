@@ -40,9 +40,12 @@ and the corresponding BF16 scores. The merger writes its local contribution
 directly and gathers nonempty remote contributions in stripe order.
 When the merger differs from the public owner, only the valid header
 prefix returns to the owner. Dense C2 keeps a preinitialized -1 tail.
-C1 publishes the full 2052-byte header at each of ten local Fetch
-receivers, including its original root. Candidate rescoring determines
-valid summary lengths from the actual input header on the device.
+C1 retains a complete 2,052-byte I32 header at each of ten attention
+receivers, including its original root. K138 transfers only the bounded
+prefix. The unused tail is initialized once with -1. Candidate rescoring
+determines valid summary lengths from the actual input header on the
+device. The candidate count and 2,048-entry capacity remain observable
+at each of the 15 Cores of that query.
 
 The [L2 graph](../layers/l2_c2_full/tensor-shapes.md) connects the
 local K138 completion to paged K134 with an explicit TaskId dependency.

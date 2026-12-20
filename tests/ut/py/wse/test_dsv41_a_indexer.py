@@ -12,6 +12,7 @@
 from contextlib import ExitStack
 from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import TypedDict
 from unittest.mock import Mock
 
 import pytest
@@ -34,8 +35,14 @@ from tests.st.wse.host_build_graph.dsv41.operators.weights.kernels.orchestration
 DEVICES = (3, 1, 0, 2)
 
 
-def _document(stages):
-    return dict(
+class _Graph(TypedDict):
+    runtime: str
+    tasks: list[dict[str, object]]
+    edges: list[dict[str, str]]
+
+
+def _document(stages) -> _Graph:
+    return _Graph(
         runtime="host_build_graph",
         tasks=[dict(task_id=str(400 + i), kernel_ids=[s.kernel], block_num=len(s.sites)) for i, s in enumerate(stages)],
         edges=[dict(pred="400", succ="402", source="explicit"), dict(pred="401", succ="402", source="explicit")],
@@ -78,9 +85,10 @@ def test_indexer_shared_core_orders_reuse():
 
 @pytest.mark.parametrize("wrong", [13, 37])
 def test_q_same_offset_wrong_core(wrong):
-    record = dict(scalars=[1, 1, 130, 7, 0, 0], tensors=[dict(window=7, tag=t, offset=512) for t in (2, 0, 0)])
+    tensors = [dict(window=7, tag=t, offset=512) for t in (2, 0, 0)]
+    record = dict(scalars=[1, 1, 130, 7, 0, 0], tensors=tensors)
     assert decode(record, "idx_qb", 0, DEVICES) == Stage("idx_qb", 130, (7,))
-    record["tensors"][1]["window"] = wrong
+    tensors[1]["window"] = wrong
     with pytest.raises(AssertionError, match="nonlocal operand"):
         decode(record, "idx_qb", 0, DEVICES)
 

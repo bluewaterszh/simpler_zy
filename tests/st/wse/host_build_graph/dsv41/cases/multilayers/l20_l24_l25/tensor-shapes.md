@@ -2,7 +2,18 @@
 
 The Simpler test in this directory checks the logical outputs against the CPU reference and verifies the resident Device and Core bindings.
 
-The three layers run in order across four Devices. Each stage maps its own logical Blocks to physical Cores. The same batch of 8 tokens passes through the frontends, attention, and FFN of L20, L24, and L25 in order. The three routed slots and one shared slot retain the routing contract of the single-layer cases.
+The same batch of eight tokens crosses three consecutive grouped Runs
+on one Worker. Each layer has one Host submission, one NEXT_LEVEL node,
+four Device dispatches and one terminal wait. The next layer borrows
+the completed storage. Report its confirmations of predecessor handles
+separately from new submissions and from the waits in rejection tests.
+
+| Layer | Tasks | Blocks | Producer and consumer |
+| ----- | ----: | -----: | --------------------- |
+| L20 | 89 | 1808 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
+| L24 | 84 | 1720 | K138 rescores the L20 candidates, K134 reads the new selection |
+| L25 | 68 | 1440 | K134 uses the accepted L24 selection and L20 pool |
+| Full chain | 241 | 4968 | Three distinct root submissions and 12 Device dispatches |
 
 ```bash
 python -m pytest tests/st/wse/host_build_graph/dsv41/cases/multilayers/l20_l24_l25 --platform wsesim --manual include --device 0-3
@@ -10,42 +21,40 @@ python -m pytest tests/st/wse/host_build_graph/dsv41/cases/multilayers/l20_l24_l
 
 ## Attention handoff
 
-L20 and L24 reserve separate Indexer Q, Weights and 64-byte scan-weight
-regions. Each scan reads the local Q row from its own eight-record view.
-L24 inherits the L20 transform and explicit matrix unless its caller
-provides them. Before reading split K and scales, L24 checks that the resulting
-basis matches the producer tag, including the exact BF16 matrix digest.
+L20 and L24 use separate Indexer projections. Only scoring stripes need Q
+and a 64-byte BF16 weight row. L24 checks the inherited transform and
+the exact BF16 matrix digest before reading L20 split K and scales.
 
-| Producer and data | Producer device layout | Consumer and access method |
-| ----------------- | ---------------------- | -------------------------- |
-| L20 `compressed_pool` | Bailu, [256, 320] U8, one compressed KV per row | L20, L24 and L25 Fetch use the same shared home-GM payload |
-| `compressed_pages` | 2 U32 values initialized on each of the 80 FA cores at startup | L20 uses its private table. L24 and L25 share the same resident copy on each Core |
-| `split_pages` | 1 U32 value initialized on each of the 120 L24 scan cores at startup | L24 scans read local SRAM directly |
-| L20 split K and scales | Cores 0–7 each store [128, 64] U8 codes and [128, 4] U8 scales | L24 scan tasks read according to the page table and candidate block positions |
-| L20 `candidate_blocks` → `cand_pool` | Eight roots supply I32[2049] headers containing count, logical block IDs and -1 padding | L24 scan reads its local L20 header on all 120 Cores |
-| L24 `selected_positions` | One I32[513] record per token, containing count, logical positions, and -1 padding | Scan 138 publishes to 80 FA Cores. L24 and L25 Fetch share each local replica |
+| Data | Producer layout | Actual reader |
+| ---- | --------------- | ------------- |
+| L20 `compressed_pool` | One home-GM U8[256,320] pool with four home views | K134 in all three layers |
+| `compressed_pages` | The original two U32 pages and eight live one-word prefixes | L24 and L25 reuse the L20 K134 prefixes at the same addresses |
+| `split_pages` | One U32 page per split replica | Only the active L24 stripes need local page data |
+| L20 split K and scales | Cores 0–7 hold U8[128,64] codes and U8[128,4] scales | L24 reads selected rows through the ordered K and scale endpoints |
+| L20 `candidate_blocks` and `cand_pool` | Eight root I32[2049] headers, each with 14 further replicas | All 120 L24 receivers bind their own original L20 records |
+| L24 `selected_positions` | One I32[513] root per token and nine further local records per root | L24 and L25 use the same 80 selection addresses |
 
-The token root cores for both index record types are 0, 3, 30, 33, 60, 63, 90, 93 in order. Host loads weights, initial caches, page tables, and task descriptors at startup. Data is accessed through device-buffer bindings during execution, and end-state observations are used for golden comparison.
+The physical roots in logical token order are 0, 3, 30, 33, 60, 63, 90
+and 93. The SRAM initialization batch sets the unused fields to -1.
+K138 joins the root PEs and sends only the bounded count and ID prefix.
+The original full headers, including all padding, are checked exactly.
 
-| Layer | Ordered retrieval and attention tasks |
-| ----- | ------------------------------------- |
-| L20 | Full Scan 138 → gen_cand_pool 120 → Fetch 56 → Attention 134 |
-| L24 | Pool Scan 138 → Fetch 56 → Attention 134 |
-| L25 | Fetch 56 → Attention 134 |
-
-Scan publishes selections after the four root PEs join. For each query
-stripe zero retains its own I32[513] header and stripes 1 through 9
-receive the same 2052 bytes. The 16 five-Core groups
-each process 32 heads. Lane 0 computes the local window. Lanes 1–4 each
-read up to 128 records of 320 bytes and pass a U32 count to Attention.
-The chain records 80 local headers and 64 record buffers for each Fetch.
-It reads each active Scan K/S Endpoint table and checks the actual Fetch bindings, the local page tables,
-the eight split K and scale owners and all 120 candidate copies. The independent
-`l20_cand_pool` comparison is exact and separate from `layer_precision`.
+The short history needs one compressed segment per token. Eight primary
+readers share valid rows with eight paired readers. The other cache
+lanes need no record storage. Lane zero computes the window for each
+half of 32 heads. Selection, page prefixes, active K and scale directories,
+pair destinations and every candidate replica are checked against the
+actual arguments. The independent `l20_cand_pool` comparison is separate
+from `layer_precision`.
 
 ## MoE to the next layer frontend
 
-The complete Down Run on all four Devices precedes each layer's combine input transfers and computation. The 80 combine outputs use the HC layout. Rank `r` writes both `x` and `pre_mix` on child `r % 4`, Core `r // 4`. The next HC stage consumes those same SRAM views. See [task completion](../../common/tensor-shapes.md#task-completion).
+In every layer the graph orders Gate, FFN Down and K136 explicitly.
+K136 uses the same 80 dense HC positions and the same four Devices.
+Rank `r` writes both `x` and `pre_mix` on child `r % 4`, Core `r // 4`.
+The following HC stage consumes those same SRAM views. Its owner and
+the cache leases remain valid through the final reader.
+See [task completion](../../common/tensor-shapes.md#task-completion).
 
 Each layer retains the full BF16 Down outputs in Gate order. Ranks 0–79
 hold three routed shards of shape `[capacity,64]`. Ranks 80–119 hold

@@ -16,7 +16,7 @@ For logical block i, define b(i) = 16⌊8080i/120⌋. This Core owns [b(i), b(i+
 
 The native input remains a `SharedTile<SharedMatrixRight<BF16,8,64>>` loaded with `TLOAD<8>`. The four physical PEs share the operator-local LINX CoreContext; every PE executes all 17 matrix groups for every K64 panel, including PE3 in the 1072-column tail.
 
-### Placement and lifetime
+## Placement and lifetime
 
 All 120 ranks participate. The application retains the original 80 K64 groups, weight order, strided stores and logical output mapping. One grouped submission dispatches one Task with 30 Blocks per Device. The only shared-memory broadcast is local to a Core. No device task constructs a static replica.
 

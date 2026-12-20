@@ -10,6 +10,7 @@
 """Cache writeback graph and immutable-row checks shared with the real WSE runners."""
 
 from types import SimpleNamespace
+from typing import TypedDict
 
 import pytest
 
@@ -17,16 +18,22 @@ from tests.st.wse.host_build_graph.dsv41.cases.c2_cache_writeback.verification i
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import initial_segments
 
 
-def _chain(kernels, blocks):
-    tasks = [
+class _Graph(TypedDict):
+    runtime: str
+    tasks: list[dict[str, object]]
+    edges: list[dict[str, str]]
+
+
+def _chain(kernels, blocks) -> _Graph:
+    tasks: list[dict[str, object]] = [
         dict(task_id=str(2**60 + i), kernel_ids=[-1, k, -1], block_num=n)
         for i, (k, n) in enumerate(zip(kernels, blocks, strict=True))
     ]
     edges = [
-        dict(pred=u["task_id"], succ=v["task_id"], source="explicit")
+        dict(pred=str(u["task_id"]), succ=str(v["task_id"]), source="explicit")
         for u, v in zip(tasks[:-1], tasks[1:], strict=True)
     ]
-    return dict(runtime="host_build_graph", tasks=list(reversed(tasks)), edges=edges)
+    return _Graph(runtime="host_build_graph", tasks=list(reversed(tasks)), edges=edges)
 
 
 @pytest.mark.parametrize("child", (0, 1, 2, 3))
