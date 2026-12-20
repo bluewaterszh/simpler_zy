@@ -11,6 +11,7 @@
 
 from contextlib import ExitStack
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import Mock
 
 import numpy as np
@@ -18,7 +19,7 @@ import pytest
 from simpler.callable_identity import CallableHandle
 from simpler.device_memory import FixedDeviceMemory
 from simpler.task_interface import TaskArgs
-from simpler.worker import RunHandle, RunReclamationUnconfirmed
+from simpler.worker import RunHandle, RunReclamationUnconfirmed, Worker
 from simpler.wse import SramBinding
 
 from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
@@ -72,6 +73,11 @@ class Boundary:
         return run
 
 
+def _binding(worker: Boundary) -> SramBinding:
+    # The double implements the Worker protocol used by the real SRAM batch.
+    return SramBinding(cast(Worker, worker))
+
+
 def _producer(worker):
     # Eight states lie within eight kg fields. Each latent has a second, unused 512-byte half.
     fields = {}
@@ -83,7 +89,7 @@ def _producer(worker):
             fields[rank, field] = Endpoint(address, width, child, rank // 4, DEVICES[child])
         writes.append(storage.region("latent", fields[rank, "latent"].address, 512))
         writes.append(storage.Region("kg", (fields[rank, "state"].address.base - 512,), 2048))
-    with SramBinding(worker) as batch:
+    with _binding(worker) as batch:
         producer = c2.Deployment(
             batch=batch,
             device_ids=DEVICES,
@@ -192,7 +198,7 @@ def test_no_lazy_publication_after_a_write_before_first_observation():
 
 
 def _reader(worker, generation):
-    with SramBinding(worker) as batch:
+    with _binding(worker) as batch:
         generation.require(worker, 1)
         generation.retain(worker, batch)
         generation.retire_with(batch)
@@ -330,7 +336,7 @@ def test_confirmed_submission_failure_invalidates_old_run_and_releases_updates()
 def test_c2_static_image_excludes_writers_until_retirement():
     worker = Boundary()
     producer = _producer(worker)
-    with pytest.raises(RuntimeError, match="busy"), SramBinding(worker):
+    with pytest.raises(RuntimeError, match="busy"), _binding(worker):
         pytest.fail("competing plan acquired the prepared Worker")
     for offset in (0, 127):
         with pytest.raises(ValueError, match="reader"):
@@ -380,5 +386,5 @@ def test_c2_preserves_original_error_on_unconfirmed_reclamation(on_submit):
     assert producer.image.readers == 1
     with pytest.raises(RuntimeError, match="teardown"):
         storage.preflight(worker, producer.writes)
-    with pytest.raises(RuntimeError, match="teardown"), SramBinding(worker):
+    with pytest.raises(RuntimeError, match="teardown"), _binding(worker):
         pytest.fail("unconfirmed Worker admitted another binding")
