@@ -164,14 +164,14 @@ def cache_operand(batch, binding, rank, *, first=0, words=None):
             result = binding["pending"][rank]
             batch.retain(result)
             return result
-        address = None
-    else:
-        start = endpoint.address + 4 * first
-        if words <= 0 or first < 0 or (first + words) * 4 > endpoint.nbytes:
-            raise ValueError("page slice exceeds original page table")
-        tensor = start.tensor((words,), DataType.UINT32)
-        address = start if binding["image"].batch is batch else None
-    return batch.view(tensor, child=endpoint.child, core=endpoint.core, address=address)
+        return endpoint.protected_input(batch, shapes=tensor.shapes, dtype=DataType(tensor.dtype))
+    if words <= 0 or first < 0 or (first + words) * 4 > endpoint.nbytes:
+        raise ValueError("page slice exceeds original page table")
+    page = endpoint.slice(first * 4, words * 4)
+    if binding["image"].batch is not batch:
+        return page.protected_input(batch, shapes=(words,), dtype=DataType.UINT32)
+    tensor = page.tensor(shapes=(words,), dtype=DataType.UINT32)
+    return batch.view(tensor, child=page.child, core=page.core, address=page.address)
 
 
 @dataclass(frozen=True)

@@ -51,6 +51,15 @@ class Endpoint:
         ):
             raise ValueError("resident endpoint must fit its selected Device/Core byte view")
 
+    def protected_input(self, batch, *, shapes=None, dtype=DataType.UINT8):
+        """Pin a published producer view for the active reader, preserving its allocation identity."""
+        tensor = self.tensor(shapes=shapes, dtype=dtype)
+        view = batch.view(tensor, address=self.address, child=self.child, core=self.core)
+        if view.device != self.device_id:
+            raise ValueError("published input belongs to another physical Device")
+        batch.protect(view)
+        return view
+
     def slice(self, offset, length):
         if offset < 0 or length <= 0 or offset > self.nbytes or length > self.nbytes - offset:
             raise ValueError("resident byte span exceeds endpoint")

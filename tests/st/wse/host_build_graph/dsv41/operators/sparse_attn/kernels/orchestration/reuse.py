@@ -434,13 +434,18 @@ def _allocate(batch, source, cleanup, memories, site, data, dtype):
     return view
 
 
-def _input(batch, source, ep, dtype, *, pending=False):
-    view = batch.view(
-        ep.tensor(shapes=(ep.nbytes // 4,), dtype=dtype),
-        child=ep.child,
-        core=ep.core,
-        address=ep.address if pending else None,
-    )
+def _input(batch, source, ep, dtype, *, pending=False, external=False):
+    shape = (ep.nbytes // 4,)
+    if pending or external:
+        view = batch.view(
+            ep.tensor(shapes=shape, dtype=dtype),
+            child=ep.child,
+            core=ep.core,
+            address=ep.address if pending else None,
+        )
+    else:
+        # Completed Scan outputs are held by their publication or reader lease.
+        view = ep.protected_input(batch, shapes=shape, dtype=dtype)
     source.operands.append(view)
     return view
 
@@ -462,7 +467,7 @@ def _pages(batch, source, cleanup, memories, inputs, table, plan, key, site):
         ep = inputs["page_bindings"][key].slice(0, count * 4)
         if (ep.child, ep.core) != site:
             raise ValueError("page binding must be local to its actual primary")
-        return ep, _input(batch, source, ep, DataType.UINT32)
+        return ep, _input(batch, source, ep, DataType.UINT32, external=source.producer is None)
     if plan["rank"] is not None:
         pages = inputs["main_cache"]["pages"]
         ep = pages["endpoints"][plan["rank"]].slice(0, count * 4)

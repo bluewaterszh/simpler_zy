@@ -587,7 +587,8 @@ def _candidate(batch, plan, cleanup, frame, immutable):
         batch.write(view, data)
         immutable.append(view)
         return view.tensor
-    return _operand(batch, plan.inputs["cand_pool"][owner], shape=(1, CAND_POOL), dtype=DataType.INT32).tensor
+    ep = plan.inputs["cand_pool"][owner]
+    return ep.protected_input(batch, shapes=(1, CAND_POOL), dtype=DataType.INT32).tensor
 
 
 def _inputs(batch, plan, cleanup, frame, local_pages, addresses, immutable):
@@ -864,8 +865,11 @@ def prepare(batch, plan: ScanPlan, *, global_offset=0, receivers=None, fixed_rec
     publication = require_candidates(batch.worker, plan.device_ids, plan.inputs)
     plan.preflight(global_offset)
     if plan.projection is None:
-        for _, e in plan.live:
-            _operand(batch, e)
+        for name, e in plan.live:
+            if publication is not None and name.startswith(("cand_pool[", "index_cache.")):
+                e.protected_input(batch)
+            else:
+                _operand(batch, e)
     elif plan.projection.batch is not batch:
         raise ValueError("Scan cannot take an in-graph projection from a different batch")
     outputs, views, local_pages, global_offset, upload, images = bind_cache(batch, plan, global_offset)

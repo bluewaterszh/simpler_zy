@@ -175,10 +175,8 @@ def prepare_rescan(binding, inputs, fields, sparse):
     if "index_cache" in fields:
         operands = []
         for ep in fields["cand_pool"].values():
-            operands.append(batch.view(ep.tensor(shapes=(1, 2049), dtype=DataType.INT32), child=ep.child, core=ep.core))
+            operands.append(ep.protected_input(batch, shapes=(1, 2049), dtype=DataType.INT32))
         for ep in fields["index_cache"]["split_pages"]["endpoints"].values():
-            operands.append(
-                batch.view(ep.tensor(shapes=(ep.nbytes // 4,), dtype=DataType.UINT32), child=ep.child, core=ep.core)
-            )
+            operands.append(ep.protected_input(batch, shapes=(ep.nbytes // 4,), dtype=DataType.UINT32))
         binding.bindings.bind_operands(batch, operands)
     return _scan(binding, inputs, front, layout, fields, sparse)

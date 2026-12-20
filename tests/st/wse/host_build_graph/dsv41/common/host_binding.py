@@ -210,7 +210,14 @@ def tensor_endpoint(tensor, memory, *, child, core, device_id, allow_global=Fals
     address, extent = native_span(tensor)
     relative = address - window.base
     if 0 <= relative <= window.nbytes and 0 < extent <= window.nbytes - relative:
-        memory.bind_input(tensor, shape=tensor.shapes, dtype=DataType(tensor.dtype), strides=tensor.strides)
+        # Resolving an observed root is not a new lifetime-long borrow. Still
+        # validate the full live descriptor, shape, strides and exact offset.
+        if tensor.buffer.identity == window.identity:
+            expected = (window + relative).tensor(tensor.shapes, DataType(tensor.dtype), tensor.strides)
+            if tensor != expected:
+                raise ValueError("observed SRAM Tensor differs from its actual root window")
+        else:
+            memory.bind_input(tensor, shape=tensor.shapes, dtype=DataType(tensor.dtype), strides=tensor.strides)
         return Endpoint(window + relative, extent, child, core, device_id)
     if allow_global:
         gm = memory.get_base_addr(memory="global")

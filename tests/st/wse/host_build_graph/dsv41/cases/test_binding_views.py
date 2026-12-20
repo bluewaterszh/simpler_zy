@@ -12,6 +12,7 @@
 import pytest
 from simpler import Worker
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
+from simpler.wse import SramBinding
 
 from tests.st.wse.host_build_graph.dsv41.common.host_binding import tensor_endpoint
 from tests.st.wse.host_build_graph.dsv41.common.orchestration.native_arguments import NativeBindings
@@ -40,6 +41,7 @@ def test_allocated_tensor_endpoint(st_platform, st_device_ids, dsv41_profile):
             tensor_endpoint(tensor, memory, child=0, core=2, device_id=st_device_ids[0])
         with pytest.raises(ValueError):
             tensor_endpoint(tensor, memory, child=0, core=3, device_id=st_device_ids[1])
+        _check_published_input(worker, memory, st_device_ids[0])
         global_tensor = memory.get_base_addr(memory="global").tensor((8,), DataType.UINT8)
         with pytest.raises(ValueError):
             tensor_endpoint(global_tensor, memory, child=0, core=3, device_id=st_device_ids[0])
@@ -49,6 +51,23 @@ def test_allocated_tensor_endpoint(st_platform, st_device_ids, dsv41_profile):
         )
     finally:
         worker.close()
+
+
+def _check_published_input(worker, memory, device):
+    base = memory.get_base_addr(coreid=4)
+    tensor = (base + 512).tensor((2,), DataType.UINT32)
+    endpoint = tensor_endpoint(tensor, memory, child=0, core=4, device_id=device)
+    for offset in (0, 7):
+        with pytest.raises(ValueError, match="SRAM initialization overlaps"), SramBinding(worker) as batch:
+            view = endpoint.protected_input(batch, shapes=(2,), dtype=DataType.UINT32)
+            assert view.tensor == tensor
+            batch.retain(view)
+            start = base + 512 + offset
+            batch.write(batch.view(start.tensor((1,), DataType.UINT8), address=start, child=0, core=4), b"x")
+    # Both readers have retired. The same root range must be reusable.
+    allocation = memory.alloc_local([4], shape=(1024,), dtype=DataType.UINT8)
+    assert allocation[0].base == base.base
+    memory.free_local(allocation)
 
 
 def test_nested_bindings_keep_unused_sram_allocatable(st_platform, st_device_ids, dsv41_profile):
