@@ -434,14 +434,14 @@ def _allocate(batch, source, cleanup, memories, site, data, dtype):
     return view
 
 
-def _input(batch, source, ep, dtype, *, pending=False, external=False):
+def _input(batch, source, ep, dtype, *, pending=False):
     shape = (ep.nbytes // 4,)
-    if pending or external:
+    if pending:
         view = batch.view(
             ep.tensor(shapes=shape, dtype=dtype),
             child=ep.child,
             core=ep.core,
-            address=ep.address if pending else None,
+            address=ep.address,
         )
     else:
         # Completed Scan outputs are held by their publication or reader lease.
@@ -467,7 +467,16 @@ def _pages(batch, source, cleanup, memories, inputs, table, plan, key, site):
         ep = inputs["page_bindings"][key].slice(0, count * 4)
         if (ep.child, ep.core) != site:
             raise ValueError("page binding must be local to its actual primary")
-        return ep, _input(batch, source, ep, DataType.UINT32, external=source.producer is None)
+        if source.producer is not None:
+            return ep, _input(batch, source, ep, DataType.UINT32)
+        # A Host pool supplies the authoritative pages. The caller names
+        # their final locations, which may still contain an earlier table.
+        tensor = ep.tensor(shapes=(count,), dtype=DataType.UINT32)
+        view = batch.view(tensor, child=ep.child, core=ep.core, address=ep.address)
+        batch.write(view, table[:count].tobytes())
+        source.initialized.append(view)
+        source.operands.append(view)
+        return ep, view
     if plan["rank"] is not None:
         pages = inputs["main_cache"]["pages"]
         ep = pages["endpoints"][plan["rank"]].slice(0, count * 4)
@@ -515,6 +524,15 @@ def _inputs(batch, inputs, devices, memories, initialized):
     if "page_bindings" in inputs and inputs["page_count"] != len(table):
         raise ValueError("resident page table differs from its declared extent")
     sel = _selection(batch, inputs, devices, table, slots)
+    if "page_bindings" in inputs and source.producer is not None:
+        # A completed L24 selection verifies the pages in _selection.
+        # An in-graph L24 rescan uses the preceding L20 publication.
+        if sel.form != LOCAL_HEADER:
+            raise ValueError("resident page prefixes require a C1 selection")
+        if (scan := inputs.get("selection_scan")) is not None:
+            if scan.candidate_publication is None:
+                raise ValueError("resident page prefixes require a C1 publication")
+            scan.candidate_publication.verify_pages(batch.worker, inputs)
     source.lease = sel.lease
     if source.producer is not None and source.generation.staged is None:
         # The L2 loan ends at the L3 wait. L3's output batch can live past

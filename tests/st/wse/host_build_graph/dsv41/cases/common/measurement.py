@@ -121,6 +121,18 @@ def _observe(method, events, edge):
     return call
 
 
+def _existing_allocations(worker, address, key, windows):
+    """Resolve page slots allocated by a caller before collection started."""
+    if address.identity in windows:
+        return
+    with worker._fixed_memory_lock:
+        for buffer, origin, offset, reserved in worker._fixed_allocations.values():
+            if origin == address.identity:
+                assert buffer.base == address.base + offset
+                assert 0 <= offset and buffer.nbytes <= reserved <= address.nbytes - offset
+                windows[buffer.identity] = key, address.base
+
+
 @contextmanager
 def collect(work, *, edge=False):
     """Write Host operations and per-Core reserved address high-water marks.
@@ -189,6 +201,7 @@ def collect(work, *, edge=False):
             device = self._fixed_memory_source_device(worker_id, -1 if deviceid is None else deviceid)
             key = f"{device}/{coreid}"
             cores.setdefault(key, dict(capacity=address.nbytes, high_water=0))
+            _existing_allocations(self, address, key, windows)
         windows[address.identity] = key, address.base
         return address
 

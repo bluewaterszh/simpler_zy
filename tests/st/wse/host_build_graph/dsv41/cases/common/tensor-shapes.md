@@ -51,6 +51,13 @@ The [L2 graph](../layers/l2_c2_full/tensor-shapes.md) connects the
 local K138 completion to paged K134 with an explicit TaskId dependency.
 Only the primary owner of a nonempty cache segment reads its selected IDs.
 
+For a Host pool, the ordered U32 `table` supplies the page numbers.
+Optional `page_bindings` assign the final SRAM locations at all 80
+receivers. Initialization writes only each active primary's required
+prefix, even if the same storage was used for an earlier table.
+Replay reads these protected prefixes without an upload. An L20 resident
+pool already has verified prefixes and shares them with L24 and L25.
+
 ## Standalone operators
 
 - [c1_compressor](../c1_compressor/tensor-shapes.md)
