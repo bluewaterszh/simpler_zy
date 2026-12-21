@@ -21,6 +21,7 @@ from ....layers.l20_c1_full import program
 from ...common.layer_outputs import (
     check_c1,
     collect,
+    deploy_checked,
     tail_fields,
     verify_c1_fetch,
     verify_candidate_pool,
@@ -101,7 +102,9 @@ def run_with_worker(
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
-    binding = program.deploy(
+    config.enable_dep_gen = True
+    binding = deploy_checked(
+        program.deploy,
         worker,
         inputs,
         built=built,
@@ -116,7 +119,7 @@ def run_with_worker(
     checks = check_c1(application, case, actual, expected, {name: spec["owners"] for name, spec in specs.items()})
     functional = dict(
         indexer=verify_indexer(binding),
-        gen_cand_pool=verify_candidate_pool(binding),
+        candidate_replicas=verify_candidate_pool(binding),
         retrieve=verify_full_scan(worker, binding.stages["retrieve"]),
     )
     verify_c1_fetch(binding, 20, actual["selected_positions"], actual["compressed_pool"][0], inputs.attention["table"])
@@ -132,7 +135,7 @@ def run_with_worker(
     failed = {name: result for name, result in checks.items() if not result["passed"]}
     if failed:
         raise AssertionError(json.dumps(failed, indent=2))
-    binding.completion.wait()
+    assert binding.completion.finalized and binding.calls.completed == (binding.completion,)
     topology = []
     for child, device in enumerate(binding.device_ids):
         memory = worker.device_memory(worker_id=child)

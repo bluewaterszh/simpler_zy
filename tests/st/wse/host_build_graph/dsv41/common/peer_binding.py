@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Native mixed SRAM/GM collective metadata; caller owns arenas and lifetimes.
+"""Native SRAM and mixed SRAM/GM collective metadata; caller owns arenas and lifetimes.
 
 This backend binding has no source kernel-lib counterpart. Sources are ordered
 physical endpoints. Producer completion precedes collective consumption and all
@@ -17,18 +17,250 @@ consumer completions precede reuse, as explicit caller task dependencies.
 import os
 import struct
 from collections import defaultdict
+from collections.abc import Iterable, Mapping, Set
+from contextlib import ExitStack
 from dataclasses import dataclass
 
 from simpler.buffer import FixedMemoryAddress
-from simpler.task_interface import DataType, TaskArgs, TensorArgType
+from simpler.task_interface import DataType, TaskArgs, Tensor, TensorArgType
+from simpler.wse import SramBinding, SramOperand
 
-ENDPOINT_BYTES = 40
+from . import fixed_global_regions as storage
+
+_ENDPOINT = struct.Struct("<QQQIIII")
+ENDPOINT_BYTES = _ENDPOINT.size
+
+
+def retain_operands(orch, inputs):
+    """Hold indirect native operands in the Run that dispatches their consumers."""
+    orch._retain_device_inputs(tuple(inputs))
+
+
+def _encode_endpoint(base, nbytes, device, core, *, published=0, visible=True):
+    return _ENDPOINT.pack(base, published, nbytes, device, core, int(visible), 0)
+
+
+@dataclass(frozen=True)
+class SramPeerBinding:
+    endpoints: tuple[Tensor, ...]
+
+
+def _location(view):
+    return f"Device {view.device} Core {view.core} [{view.offset}, {view.offset + view.span})"
+
+
+def _retain_operands(binding, name, role, operands):
+    if isinstance(operands, (Mapping, Set, str, bytes)):
+        raise ValueError(f"{name} requires ordered {role} views")
+    views = tuple(operands)
+    if not views:
+        raise ValueError(f"{name} requires at least one {role}")
+    for index, view in enumerate(views):
+        if not isinstance(view, SramOperand):
+            raise TypeError(f"{name} {role}[{index}] requires an SRAM operand")
+        if not view.contiguous:
+            raise ValueError(f"{name} {role}[{index}] {_location(view)} must be contiguous")
+        try:
+            binding.retain(view)
+        except ValueError as exc:
+            raise ValueError(f"{name} {role}[{index}] {_location(view)}: {exc}") from exc
+    return views
+
+
+def _check_visibility(memory, sources, target_label):
+    for index, source in enumerate(sources):
+        try:
+            window = memory.get_base_addr(memory="local", deviceid=source.device, coreid=source.core)
+        except ValueError as exc:
+            raise ValueError(f"{target_label} cannot see source[{index}] {_location(source)}") from exc
+        if (
+            window.identity != source.window.identity
+            or window.base != source.window.base
+            or source.offset + source.nbytes > window.nbytes
+        ):
+            raise ValueError(f"{target_label} has a different SRAM window for source[{index}] {_location(source)}")
+
+
+def prepare_sram_peers(
+    binding: SramBinding, *, name: str, sources: Iterable[SramOperand], targets: Iterable[SramOperand]
+) -> SramPeerBinding:
+    """Register one complete, rank-ordered Endpoint table per consumer in the active SRAM batch.
+
+    The caller declares live inputs and runtime writes and orders production,
+    indirect reads and reuse. Registration only inspects the source metadata.
+    """
+    sources = _retain_operands(binding, name, "source", sources)
+    targets = _retain_operands(binding, name, "target", targets)
+    payload = b"".join(_encode_endpoint(src.base, src.nbytes, src.device, src.core) for src in sources)
+    local_sources = defaultdict(list)
+    for index, source in enumerate(sources):
+        local_sources[source.window.identity].append((index, source))
+
+    checked = set()
+    tables = []
+    for index, target in enumerate(targets):
+        label = f"{name} target[{index}] {_location(target)}"
+        address = target.address
+        if address is None or DataType(target.tensor.dtype) != DataType.UINT8:
+            raise ValueError(f"{label} requires a writable UINT8 target")
+        if target.base % 8 or target.nbytes < len(payload):
+            raise ValueError(f"{label} requires 8-byte alignment and at least {len(payload)} bytes")
+        end = target.offset + len(payload)
+        for rank, source in local_sources[target.window.identity]:
+            if target.offset < source.offset + source.nbytes and source.offset < end:
+                raise ValueError(f"{label} table prefix overlaps source[{rank}] {_location(source)}")
+        # All Cores of one child share its native mapping.
+        if target.child not in checked:
+            _check_visibility(binding.worker.device_memory(worker_id=target.child), sources, label)
+            checked.add(target.child)
+        if tuple(target.tensor.shapes) == (len(payload),):
+            tables.append(target)
+        else:
+            prefix = address.tensor((len(payload),), DataType.UINT8)
+            tables.append(binding.view(prefix, address=address, child=target.child, core=target.core))
+
+    storage.check_targets(binding.worker, (table.tensor for table in tables))
+    for table in tables:
+        binding.write(table, payload)
+    return SramPeerBinding(tuple(table.tensor for table in tables))
+
+
+class Uploads:
+    """Validate a complete table/configuration set before copying its first byte."""
+
+    def __init__(self, worker, memories, devices):
+        self.worker = worker
+        self.homes = tuple(m.get_base_addr(memory="global") for m in memories)
+        self.devices = tuple(devices)
+        self.copies = []
+        self.targets = []
+        self.publications = []
+        self._stable = []
+        self._overwritten = []
+        self._inputs = {}
+        self._sources = []
+        self._image = None
+
+    @property
+    def image(self):
+        return self._image
+
+    def protect(self, image):
+        """Prevent any part of this preparation from replacing its own planned input."""
+        self._inputs[image] = image.revision
+
+    def borrow(self, endpoints):
+        """Keep the exact bytes from already completed producers through delayed use."""
+        self._sources.extend((ep.address.base, ep.address.base + ep.nbytes) for ep in endpoints)
+
+    def borrow_region(self, region):
+        """Retain all physical aliases of one already initialized range."""
+        self._sources.extend((start, start + region.size) for start in region.starts)
+
+    def sources(self):
+        # A following batch may read the same shard again.
+        spans = []
+        for start, end in sorted(self._sources):
+            if spans and start < spans[-1][1]:
+                spans[-1] = (spans[-1][0], max(end, spans[-1][1]))
+            else:
+                spans.append((start, end))
+        return tuple(storage.Region("completed input", (start,), end - start) for start, end in spans)
+
+    def overwrite(self, regions):
+        self._overwritten.extend(regions)
+
+    def _target(self, address, size):
+        for i, home in enumerate(self.homes):
+            if address.identity == home.identity:
+                offset = address.base - home.base
+                aliases = tuple(
+                    m.base + offset
+                    for child, m in enumerate(self.homes)
+                    if self.devices[child] // 4 == self.devices[i] // 4
+                )
+                if (
+                    offset < 0
+                    or size > address.nbytes
+                    or any(
+                        offset + size > m.nbytes
+                        for child, m in enumerate(self.homes)
+                        if self.devices[child] // 4 == self.devices[i] // 4
+                    )
+                ):
+                    raise ValueError("exchange metadata exceeds the selected GM window")
+                return storage.Region("exchange metadata", tuple(dict.fromkeys(aliases)), size)
+        return storage.region("exchange input", address, size)
+
+    def add(self, copy, address, payload, *args, stable=True):
+        target = self._target(address, len(payload))
+        self.targets.append(target)
+        self.copies.append((copy, address, bytes(payload), args))
+        if stable:
+            self._stable.append(target)
+
+    def publish(self, sources, publications):
+        seen = set()
+        for source, slots in zip(sources, publications, strict=True):
+            if slots is not None:
+                target = self._target(slots[source.child], source.nbytes)
+                if target not in seen:
+                    self.publications.append(target)
+                    seen.add(target)
+
+    def check(self, *, replacing=False):
+        storage.preflight(self.worker, (*self.publications, *self.targets), disjoint=True, replacing=replacing)
+
+    def initialize(self):
+        initialize_all((self,))
+        return self.image
+
+    def verify(self):
+        if self.image is None:
+            raise ValueError("exchange metadata not initialized")
+        self.image.require(self.worker, 0)
+
+
+def initialize_all(stages):
+    """Finish each existing stage's layout, then issue its original ordered copies."""
+    plans = tuple(stages)
+    worker = plans[0].worker
+    destinations, prepared = [], []
+    with ExitStack() as protected:
+        for plan in plans:
+            if plan.worker is not worker or plan.image is not None or len(plan.copies) != len(plan.targets):
+                raise ValueError("invalid or already initialized fixed upload group")
+            for (_, address, data, _), target in zip(plan.copies, plan.targets, strict=True):
+                if plan._target(address, len(data)) != target:
+                    raise ValueError("fixed upload target changed after planning")
+            for image, revision in plan._inputs.items():
+                image.require(worker, revision)
+                image.retain(worker, protected)
+            sources = plan.sources()
+            if sources:
+                storage.Image(worker, sources).retain(worker, protected)
+            destinations.extend((*plan.publications, *plan.targets))
+            immutable = storage.stable_parts(plan._stable, plan._overwritten)
+            prepared.append((plan, tuple(plan.copies), (*immutable, *sources)))
+        storage.preflight(worker, destinations, disjoint=True)
+        for plan, copies, _ in prepared:
+            plan.copies.clear()
+            for copy, address, payload, args in copies:
+                copy(worker, address, payload, *args)
+        for plan, _, inputs in prepared:
+            plan._image = storage.Image(worker, inputs)
+            plan._inputs.clear()
+            plan._stable.clear()
+            plan._overwritten.clear()
+            plan._sources.clear()
 
 
 def _upload(worker, address, payload, temporary_buffers=None):
+    storage.preflight(worker, [storage.region("peer table", address, len(payload))])
     host = worker.create_buffer(len(payload))
     try:
         host.host_view()[:] = payload
+        storage.check_upload(worker, address, len(payload))
         worker.copy_to(address, host)
     finally:
         if temporary_buffers is None:
@@ -53,11 +285,13 @@ class EndpointBinding:
     publications: tuple
     next_global_offset: int
     source_inputs: tuple
+    uploads: Uploads
     domain: object = None
 
     def bind(self, orch):
         """Retain cached table grants in this run before submitting their consumers."""
-        orch._retain_device_inputs(self.source_inputs)
+        self.uploads.verify()
+        retain_operands(orch, self.source_inputs)
         if self.domain is not None:
             orch.get_domain(self.domain.ref)
         return self
@@ -185,6 +419,7 @@ def prepare_peers(
     consumer_devices_by_source=None,
     grant_allocator=None,
     temporary_buffers=None,
+    _pending=None,
 ):
     """Bind actual source SRAM and only necessary foreign publication slots.
 
@@ -233,37 +468,41 @@ def prepare_peers(
         )
         for memory in memories
     )
+    uploads = _pending if _pending is not None else Uploads(worker, memories, devices)
+    uploads.publish(sources, publications)
     payloads = []
     views = []
     for child, memory in enumerate(memories):
         payload = b"".join(
-            struct.pack(
-                "<QQQIIII",
+            _encode_endpoint(
                 source.address.base,
-                0 if publication is None or publication[child] is None else publication[child].base,
                 source.nbytes,
                 source.device_id,
                 source.core,
-                int(visible[child][source_index]),
-                0,
+                published=0 if publication is None or publication[child] is None else publication[child].base,
+                visible=visible[child][source_index],
             )
             for source_index, (source, publication) in enumerate(zip(sources, publications, strict=True))
         )
         metadata_offset = cursor
         cursor += (len(payload) + 63) // 64 * 64
         address = memory.get_base_addr(memory="global") + metadata_offset
-        _upload(worker, address, payload, temporary_buffers)
+        uploads.add(_upload, address, payload, temporary_buffers)
         views.append(address.tensor(shapes=(len(payload),), dtype=DataType.UINT8))
         payloads.append(payload)
-    return EndpointBinding(
+    binding = EndpointBinding(
         tuple(views),
         tuple(payloads),
         transport,
         tuple(publications),
         cursor,
         _source_inputs(sources),
+        uploads,
         publication.domain,
     )
+    if _pending is None:
+        uploads.initialize()
+    return binding
 
 
 # Discontiguous per-member source-region binding.
@@ -284,10 +523,12 @@ class RegionBinding:
     publications: tuple
     next_global_offset: int
     source_inputs: tuple
+    uploads: Uploads
     domain: object = None
 
     def bind(self, orch):
-        orch._retain_device_inputs(self.source_inputs)
+        self.uploads.verify()
+        retain_operands(orch, self.source_inputs)
         if self.domain is not None:
             orch.get_domain(self.domain.ref)
         return self
@@ -305,6 +546,7 @@ def prepare_regions(
     global_offset,
     grant_allocator=None,
     temporary_buffers=None,
+    _pending=None,
 ):
     regions = tuple(regions)
     memories = tuple(memories)
@@ -350,6 +592,8 @@ def prepare_regions(
         tail_bytes=4 * ((len(regions) * REGION_BYTES + 63) // 64 * 64),
     )
     publications, cursor = publication.addresses, publication.next_global_offset
+    uploads = _pending if _pending is not None else Uploads(worker, memories, devices)
+    uploads.publish(sources, publications)
     tables = []
     for child, memory in enumerate(memories):
         payload = b"".join(
@@ -368,13 +612,17 @@ def prepare_regions(
         )
         address = memory.get_base_addr(memory="global") + cursor
         cursor += (len(payload) + 63) // 64 * 64
-        _upload(worker, address, payload, temporary_buffers)
+        uploads.add(_upload, address, payload, temporary_buffers)
         tables.append(address.tensor(shapes=(len(payload),), dtype=DataType.UINT8))
-    return RegionBinding(
+    binding = RegionBinding(
         regions,
         tuple(tables),
         tuple(publications),
         cursor,
         _source_inputs(sources + source_aliases),
+        uploads,
         publication.domain,
     )
+    if _pending is None:
+        uploads.initialize()
+    return binding

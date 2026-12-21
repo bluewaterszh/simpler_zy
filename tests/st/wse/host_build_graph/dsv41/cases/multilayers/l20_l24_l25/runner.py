@@ -10,28 +10,28 @@
 """Observe the resident three-layer image and apply its original final checks."""
 
 import json
-import struct
 from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 from simpler.task_interface import CallConfig
 
-from tests.st.wse.host_build_graph.dsv41.common.peer_binding import ENDPOINT_BYTES
-
 from ....common.deployment import LI_GROUPS
+from ....common.fixed_global_regions import native_span
 from ....common.host_binding import same_span, tensor_endpoint
-from ....common.sparse_attn.fetch import FIELDS
 from ....multilayers.l20_l24_l25 import program
+from ....operators.ffn import program as ffn_program
+from ...common.combine import verify_combine
 from ...common.layer_outputs import (
     collect,
+    deploy_checked,
     measure_owner,
     tail_fields,
     verify_c1_fetch,
     verify_candidate_pool,
     verify_indexer,
 )
-from ...common.native_validation import read, verify_full_scan
+from ...common.native_validation import read, scan_roles, verify_full_scan, verify_scan_sources
 from ...common.task_barrier import check_layer
 from ...layers.l20_c1_full.application import candidate_pool
 from ...layers.l20_c1_full.runner import fields as l20_fields
@@ -58,9 +58,10 @@ def fields(binding, expected):
                 endpoints=tuple(child.outputs["selected_records"]),
                 storage_dtype=values["selected_positions"].dtype.str,
             )
+        shards = ffn_program.resident_outputs(child.stages["ffn"])
         for slot in range(4):
             name = f"slot{slot}_result"
-            endpoints = tuple(child.stages["ffn"].resident_outputs()[name])
+            endpoints = shards[name]
             mapped[name] = dict(
                 owners=list(range(80, 120)) if slot == 3 else list(range(80)), endpoints=endpoints, storage_dtype="bf16"
             )
@@ -107,50 +108,50 @@ def check(case, actual, expected):
 def verify_resident(binding, inputs):
     """Check the exact views wired between the three native programs."""
     l20, l24, l25 = (binding.layers[layer] for layer in (20, 24, 25))
+    for number, layer in binding.layers.items():
+        verify_combine(layer, inputs[number].remote_expert_outputs, layer.actual_roots)
     for source, target in ((l20, l24), (l24, l25)):
-        front = target.stages["front"].front
-        assert front.resident_transfer is None
+        operands = target.stages["front"]["hc"]["operands"]
         for name in ("x", "pre_mix"):
             for rank, endpoint in enumerate(source.outputs[name]):
-                assert same_span(endpoint, front.input_endpoints[name][rank])
+                tensor = operands[rank][0 if name == "x" else 1]
+                assert native_span(tensor) == (endpoint.address.base, endpoint.nbytes)
     scan = l24.stages["reindex"]
     assert not scan.output_addresses["candidate_blocks"]
+    assert verify_scan_sources(binding.worker, scan, l20.outputs["index_cache"]) > 0
     pages = inputs[20].index["history"][0]
     for token, group in enumerate(LI_GROUPS):
         child = token // 2
         memory = binding.worker.device_memory(worker_id=child)
-        for name, peer in zip(("split_k", "split_s"), scan.peer_bindings, strict=True):
-            source = l20.outputs["index_cache"][name]["endpoints"][token]
-            sram, published, size, device, core, direct, _reserved = struct.unpack_from(
-                "<QQQIIII", peer.payloads[child], ENDPOINT_BYTES * token
-            )
-            assert (sram, size, device, core) == (source.address.base, source.nbytes, source.device_id, source.core)
-            assert direct and not published
         for stripe, owner in enumerate(group):
             args = scan.task_args[child]
             first = 5 * (15 * (token % 2) + stripe)
             location = dict(child=child, core=owner % 30, device_id=binding.device_ids[child])
             local = tensor_endpoint(args.tensor(first + 4), memory, **location)
             assert same_span(local, l20.outputs["cand_pool"][owner])
-            table = tensor_endpoint(args.tensor(first + 3), memory, **location)
-            np.testing.assert_array_equal(read(binding.worker, table, "<u4", pages.shape), pages)
+            if (token, stripe) in scan.cache_sources:
+                table = tensor_endpoint(args.tensor(first + 3), memory, **location)
+                np.testing.assert_array_equal(read(binding.worker, table, "<u4", pages.shape), pages)
+            else:
+                control = tensor_endpoint(args.tensor(first), memory, **location)
+                for index in (1, 2, 3):
+                    alias = tensor_endpoint(args.tensor(first + index), memory, **location)
+                    assert alias.address.base == control.address.base and alias.nbytes == 1 << (index - 1)
     pool = l20.outputs["main_cache"]["pool"]
-    for layer, fetch in (
-        (20, l20.stages["indexed_attention"]),
-        (24, l24.stages["indexed_attention"]),
-        (25, l25.stages["c1_reuse_fa"]),
-    ):
-        for key, fields in fetch.endpoints.items():
-            token, half, lane = key
-            child = token // 2
+    for layer in (l20, l24, l25):
+        fa = layer.stages["attention"]
+        for child, args in enumerate(fa["tasks"]):
             native = pool["home_tensors"][child]
-            offset = (10 * (token % 2) + 5 * half + lane) * len(FIELDS)
-            actual = fetch.fetch_args[child].tensor(offset + FIELDS.index("pool"))
+            actual = args.tensor(80)
             assert actual.buffer == native.buffer and actual.byte_offset == native.byte_offset == pool["global_offset"]
             assert tuple(actual.shapes) == tuple(pool["shape"])
-            if layer in (24, 25):
-                assert same_span(fields["pages"], l24.resident_inputs["page_bindings"][key])
-                assert same_span(fields["selection"], l24.outputs["selection_fa"][key])
+        readers = {key: row["pages"] for key, row in fa["endpoints"].items() if "pages" in row}
+        assert set(readers) == set(l24.resident_inputs["page_bindings"])
+        for key, ep in readers.items():
+            assert same_span(ep, l24.resident_inputs["page_bindings"][key])
+        producer = l20 if layer is l20 else l24
+        for key, row in fa["endpoints"].items():
+            assert same_span(row["selection"], producer.outputs["selection_fa"][key])
 
 
 def run_with_worker(
@@ -177,7 +178,9 @@ def run_with_worker(
         config = CallConfig()
         config.enable_chip_swimlane = chip_level
         config.output_prefix = str(work / "capture")
-    binding = program.deploy(
+    config.enable_dep_gen = True
+    binding = deploy_checked(
+        program.deploy,
         worker,
         inputs,
         built=built,
@@ -197,8 +200,10 @@ def run_with_worker(
         if layer in (20, 24):
             stage["indexer"] = verify_indexer(child)
         if layer == 20:
-            stage["gen_cand_pool"] = verify_candidate_pool(child)
+            stage["candidate_replicas"] = verify_candidate_pool(child)
             stage["retrieve"] = verify_full_scan(worker, child.stages["retrieve"])
+        if layer == 24:
+            stage["rescan_roles"] = scan_roles(worker, child.stages["reindex"])
         if stage:
             functional[str(layer)] = stage
         verify_c1_fetch(

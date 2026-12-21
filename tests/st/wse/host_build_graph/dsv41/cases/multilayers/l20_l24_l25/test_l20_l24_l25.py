@@ -10,15 +10,20 @@
 """Run the original whole-chain case on the caller's serialized WSE resource."""
 
 import os
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import measure_owner
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.runner import run_with_worker
+from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS
+from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
 from tests.st.wse.host_build_graph.dsv41.layers.l20_c1_full import program as l20
 from tests.st.wse.host_build_graph.dsv41.layers.l24_c1_reindex import program as l24
+from tests.st.wse.host_build_graph.dsv41.layers.l25_c1_reuse import program as l25
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 pytestmark = [
@@ -27,6 +32,107 @@ pytestmark = [
     pytest.mark.runtime("host_build_graph"),
     pytest.mark.device_count(4, aligned=True),
 ]
+
+
+def _check_release(chain):
+    worker = chain.worker
+    assert worker._fixed_allocations
+    chain.close()
+    assert not worker._fixed_allocations
+
+
+def _check_candidates(producer, consumer, inputs):
+    worker = producer.worker
+    incoming = consumer.resident_inputs
+    rows = incoming["cand_pool"]
+    last = LI_GROUPS[0][-1]
+    proof = producer.candidate_publication
+    scan = producer.stages["retrieve"]
+    proof.check_plan(scan)
+    with (
+        patch.dict(scan.outputs["cand_pool"], {last: replace(rows[last], nbytes=rows[last].nbytes - 4)}),
+        pytest.raises(ValueError, match="ordered root"),
+    ):
+        proof.check_plan(scan)
+    with (
+        patch.object(worker, "copy_to", side_effect=AssertionError("candidate conflict reached upload")),
+        patch.object(worker, "submit", side_effect=AssertionError("candidate conflict reached submit")),
+    ):
+        for ids in ((), (0,), (1,), (0, 1), (1, 0)):
+            header = np.full(2049, -1, "<i4")
+            header[0] = len(ids)
+            header[1 : 1 + len(ids)] = ids
+            with pytest.raises(ValueError, match="overlaps retained"):
+                upload(worker, rows[last].address, header.tobytes())
+        mixed = dict(rows)
+        mixed[last] = replace(rows[last])
+        for bad in (dict(cand_pool=mixed), dict(completion=consumer.completion)):
+            with pytest.raises(ValueError, match="successful ordered publication"):
+                l24.deploy(
+                    worker,
+                    dict(vars(inputs), incoming=dict(incoming, **bad)),
+                    built=consumer.built,
+                    build_dir=consumer.build_dir,
+                    device_ids=producer.device_ids,
+                )
+    proof.verify(
+        worker,
+        producer.device_ids,
+        dict(incoming, start=inputs.options["index_start"], ratio=inputs.options["index_ratio"]),
+    )
+
+
+def _check_page_and_selection_lifetime(chain, inputs):
+    worker = chain.worker
+    published = chain.layers[20].candidate_publication
+    producer, consumer = chain.layers[24], chain.layers[25]
+    prior, incoming = producer.resident_inputs, consumer.resident_inputs
+    key = 7, 1, 4
+    pages = prior["page_bindings"]
+    selection = incoming["selection_fa"]
+    changed = dict(pages)
+    page_key = (7, 0, 1)
+    changed[page_key] = replace(pages[page_key])
+    with (
+        patch.object(worker, "copy_to", side_effect=AssertionError("unexpected C1 upload")),
+        patch.object(worker, "submit", side_effect=AssertionError("unexpected C1 submission")),
+    ):
+        full_table = chain.layers[20].outputs["main_cache"]["pages"]["endpoints"][7]
+        assert full_table.nbytes == 8 and pages[page_key].nbytes == 4
+        for row in ([1, 0], [0, 1]):
+            payload = np.asarray(row, "<u4").tobytes()
+            with pytest.raises(ValueError, match="overlaps retained"):
+                upload(worker, full_table.address, payload)
+            with pytest.raises(ValueError, match="overlaps retained"):
+                upload(worker, pages[page_key].address, payload[:4])
+            with pytest.raises(ValueError, match="exceeds its original fixed backing"):
+                upload(worker, pages[page_key].address, payload)
+        with pytest.raises(ValueError, match="overlaps retained"):
+            upload(worker, selection[key].address, bytes(2052))
+        with pytest.raises(ValueError, match="external page bindings"):
+            l24.deploy(
+                worker,
+                dict(vars(inputs[24]), incoming=dict(prior, page_bindings=changed)),
+                built=producer.built,
+                build_dir=producer.build_dir,
+                device_ids=producer.device_ids,
+            )
+        replaced = dict(selection)
+        replaced[key] = replace(selection[key])
+        for bad, reason in (
+            (dict(page_bindings=changed), "external page bindings"),
+            (dict(selection_fa=replaced), "completed L24 publication"),
+            (dict(completion=consumer.completion), "completed L24 publication"),
+        ):
+            with pytest.raises(ValueError, match=reason):
+                l25.deploy(
+                    worker,
+                    dict(vars(inputs[25]), incoming=dict(incoming, **bad)),
+                    built=consumer.built,
+                    build_dir=consumer.build_dir,
+                    device_ids=consumer.device_ids,
+                )
+    published.selection.verify(worker, producer.device_ids, incoming)
 
 
 def test_l20_l24_l25(request, wse_layer_worker, st_device_ids):
@@ -39,7 +145,10 @@ def test_l20_l24_l25(request, wse_layer_worker, st_device_ids):
         pto_isa_root=None,
         device_ids=st_device_ids,
     )
+    request.addfinalizer(lambda: _check_release(chain))
     producer, consumer = chain.layers[20], chain.layers[24]
+    _check_candidates(producer, consumer, inputs[24])
+    _check_page_and_selection_lifetime(chain, inputs)
     assert consumer.resident_inputs["index_cache_basis"] == producer.layer_contract["index_cache_basis"]
     options = dict(inputs[20].options)
     del options["index_history_basis"]
@@ -73,6 +182,7 @@ def test_remapped_multilayer_outputs(request, wse_layer_worker, st_device_ids):
     placements = {
         layer: {
             "wo_projection": tuple(tuple((layer + child + 7 * b) % 30 for b in range(20)) for child in range(4)),
+            "gate": tuple(tuple((layer + child + 7 * b) % 30 for b in range(30)) for child in range(4)),
             "ffn": tuple(tuple((layer + child - b) % 30 for b in range(30)) for child in range(4)),
         }
         for layer in (20, 24, 25)
@@ -85,11 +195,14 @@ def test_remapped_multilayer_outputs(request, wse_layer_worker, st_device_ids):
         chip_level=requested_chip_level(request),
         stage_placements=placements,
     )
+    request.addfinalizer(lambda: _check_release(chain))
     for layer, rows in placements.items():
         stages = chain.layers[layer].stages
         for child in range(4):
             assert (
-                tuple(core for c, core in stages["wo_projection"].placement if c == child)
+                tuple(core for c, core in stages["wo_projection"]["placement"] if c == child)
                 == rows["wo_projection"][child]
             )
-            assert tuple(a.core for a in stages["ffn"].arenas if a.child == child) == rows["ffn"][child]
+            for stage in ("gate", "ffn"):
+                owners = stages[stage]["owners"]
+                assert tuple(owner % 30 for owner in owners if owner // 30 == child) == rows[stage][child]

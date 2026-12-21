@@ -14,24 +14,29 @@
 namespace allreduce {
 template <unsigned Rows, unsigned Cols, unsigned Stride>
 struct Fp32View {
-    static_assert(Rows && Cols && Cols % 32 == 0 && Stride >= Cols);
+    // Each row is a single short vector or a sequence of complete 32-column vectors.
+    static_assert(Rows && Cols && Stride >= Cols && (Cols <= 32 || Cols % 32 == 0));
     float *data;
 };
 namespace inplace {
-using Chunk = pto::VecTileM32<float, 1, 32>;
-using Memory = pto::global_tensor<float, pto::RowMajor<1, 32>>;
+template <unsigned Width>
+using Chunk = pto::VecTileM32<float, 1, 32, 1, Width>;
+template <unsigned Width>
+using Memory = pto::global_tensor<float, pto::RowMajor<1, Width, 32>>;
 
-template <unsigned Rank, unsigned Members>
-__attribute__((always_inline)) inline void
-accumulate(const peer::Group &group, float *local, Chunk &previous, Chunk &input, Chunk &sum, bool publish) {
-    Memory source(reinterpret_cast<float *>(group.peer_address(Rank, reinterpret_cast<uint64_t>(local), 128)));
+template <unsigned Rank, unsigned Members, unsigned Width>
+__attribute__((always_inline)) inline void accumulate(
+    const peer::Group &group, float *local, Chunk<Width> &previous, Chunk<Width> &input, Chunk<Width> &sum, bool publish
+) {
+    constexpr unsigned bytes = Width * sizeof(float);
+    Memory<Width> source(reinterpret_cast<float *>(group.peer_address(Rank, reinterpret_cast<uint64_t>(local), bytes)));
     pto::TLOAD(input, source);
     pto::TADD(sum, previous, input);
-    if constexpr (Rank + 1 < Members) accumulate<Rank + 1, Members>(group, local, sum, input, previous, publish);
+    if constexpr (Rank + 1 < Members) accumulate<Rank + 1, Members, Width>(group, local, sum, input, previous, publish);
     else {
-        Memory owner(local);
+        Memory<Width> owner(local);
         pto::TSTORE(owner, sum);
-        if (publish) group.publish(local, 128);
+        if (publish) group.publish(local, bytes);
     }
 }
 }  // namespace inplace
@@ -52,7 +57,9 @@ __attribute__((noinline)) void sum_inplace(
     if (group.size() != Members || group.rank() >= Members || first_owner >= Members || destination > Members ||
         (!group.is_local() && phase == Phase::Complete))
         __builtin_trap();
-    constexpr unsigned per_row = Cols / 32;
+    constexpr unsigned width = Cols < 32 ? Cols : 32;
+    constexpr unsigned bytes = width * sizeof(float);
+    constexpr unsigned per_row = Cols / width;
     if (phase != Phase::Gather) {
         if (group.has_barrier()) group.sync();
         const bool publish = group.endpoints && !group.is_local() &&
@@ -62,12 +69,12 @@ __attribute__((noinline)) void sum_inplace(
         for (unsigned chunk = first_chunk; chunk < Rows * per_row; chunk += Members) {
             auto *local = tile.data + (chunk / per_row) * Stride + (chunk % per_row) * 32;
             // Reuse three tiles across the unrolled reduction to bound the simulator PE stack.
-            inplace::Chunk first, input, sum;
-            inplace::Memory source(
-                reinterpret_cast<float *>(group.peer_address(0, reinterpret_cast<uint64_t>(local), 128))
+            inplace::Chunk<width> first, input, sum;
+            inplace::Memory<width> source(
+                reinterpret_cast<float *>(group.peer_address(0, reinterpret_cast<uint64_t>(local), bytes))
             );
             pto::TLOAD(first, source);
-            inplace::accumulate<1, Members>(group, local, first, input, sum, publish);
+            inplace::accumulate<1, Members, width>(group, local, first, input, sum, publish);
         }
         if (group.has_barrier()) group.sync();
     }
@@ -77,10 +84,10 @@ __attribute__((noinline)) void sum_inplace(
             const unsigned owner = (first_owner + chunk) % Members;
             if ((group.is_local() || group.endpoints) && owner == group.rank()) continue;
             auto *local = tile.data + (chunk / per_row) * Stride + (chunk % per_row) * 32;
-            inplace::Chunk sum;
-            const auto address = group.peer_address(owner, reinterpret_cast<uint64_t>(local), 128);
-            inplace::Memory from(reinterpret_cast<float *>(address));
-            inplace::Memory to(local);
+            inplace::Chunk<width> sum;
+            const auto address = group.peer_address(owner, reinterpret_cast<uint64_t>(local), bytes);
+            inplace::Memory<width> from(reinterpret_cast<float *>(address));
+            inplace::Memory<width> to(local);
             pto::TLOAD(sum, from);
             pto::TSTORE(to, sum);
         }
